@@ -1,0 +1,296 @@
+"""Command line: ``python -m duet_calib <command>`` (or ``duetcal`` once installed).
+
+Every command prints a short human summary and writes a JSON report, so a UI
+can shell out to it or import the same functions directly. Exit code is 0
+on pass and 2 on fail.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from .board import BoardSpec, write_printable
+from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
+from .check import CheckThresholds, quick_check
+from .detect import BoardDetector
+from .io import PairingStats, iter_frames, iter_stereo
+from .sync import DEFAULT_PERIOD_MS, drift_between_sessions, estimate_offset, lr_consistency, read_codes, write_sync_page
+
+
+def _spec(args) -> BoardSpec:
+    spec = BoardSpec.load(args.board) if getattr(args, "board", None) else BoardSpec()
+    if getattr(args, "measured_square_mm", None):
+        spec = spec.with_measured_square(args.measured_square_mm)
+    return spec
+
+
+def _stereo_src(args, stats=None):
+    g = lambda k: getattr(args, k, None)
+    return dict(left=g("left"), right=g("right"), sbs=g("sbs"), timestamps=g("timestamps"), fps=g("fps"),
+                left_timestamps=g("left_timestamps"), right_timestamps=g("right_timestamps"), stats=stats)
+
+
+def _pairing_note(stats):
+    d = stats.to_dict()
+    dropped = d["left_frames_without_partner"] + d["right_frames_without_partner"]
+    if dropped and d["paired_by"] == "timestamp":
+        print(f"note: {dropped} frames had no partner in the other camera and were skipped "
+              f"(left {d['left_frames_without_partner']}, right {d['right_frames_without_partner']})")
+    elif dropped:
+        print(f"WARNING: the left and right files differ by {dropped} frames, so a frame was probably dropped and every "
+              "pair after it is mismatched. Pass --left-timestamps and --right-timestamps to pair by time.")
+    if d["lr_skew_max_ms"] is not None and d["lr_skew_max_ms"] > 1.0:
+        print(f"warning: left/right timestamps differ by up to {d['lr_skew_max_ms']:.2f} ms (hardware spec is 1 ms)")
+    return d
+
+
+def _add_stereo_args(p):
+    p.add_argument("--sbs", help="one video, left|right side by side")
+    p.add_argument("--left", help="left camera video or image folder")
+    p.add_argument("--right", help="right camera video or image folder")
+    p.add_argument("--timestamps", help="per-frame timestamp CSV (side-by-side video)")
+    p.add_argument("--left-timestamps", help="left camera timestamp sidecar; pairs frames by time")
+    p.add_argument("--right-timestamps", help="right camera timestamp sidecar; pairs frames by time")
+    p.add_argument("--fps", type=float)
+    p.add_argument("--step", type=int, default=3, help="use every Nth frame (default 3)")
+
+
+def _write(out, data):
+    if out:
+        Path(out).write_text(json.dumps(data, indent=2, default=float))
+        print(f"wrote {out}")
+
+
+def cmd_board(a):
+    spec = BoardSpec(a.squares_x, a.squares_y, a.square_mm, a.marker_mm, a.dictionary)
+    pdf = write_printable(spec, a.out, page=a.page)
+    spec.save(Path(a.out).with_suffix(".json"))
+    print(f"wrote {pdf} and {Path(a.out).with_suffix('.json')}")
+    print("Print at 100% / Actual size, check the 100 mm line, mount flat on foam board.")
+    return 0
+
+
+def cmd_sync_page(a):
+    print(f"wrote {write_sync_page(a.out, a.period_ms)}  (open on a phone, max brightness)")
+    return 0
+
+
+def cmd_calibrate(a):
+    spec = _spec(a)
+    det = BoardDetector(spec)
+    stats = PairingStats()
+    frames = iter_stereo(**_stereo_src(a, stats), step=a.step)
+    views, size, ml, mr = collect_views(frames, det)
+    pairing = _pairing_note(stats)
+    th = Thresholds()
+    if a.expected_baseline_mm:
+        th.baseline_mm = (a.expected_baseline_mm, a.baseline_tol_mm)
+    res = calibrate_stereo(views, size, ml, mr, spec, model=a.model, thresholds=th, serial=a.serial)
+    d = res.data
+    d["pairing"] = pairing
+    if "stereo" in d:
+        print(f"stereo views {d['stereo']['views']}, baseline {d['stereo']['baseline_mm']:.2f} mm, "
+              f"error L {d['left']['rms_px']:.2f} / R {d['right']['rms_px']:.2f} / stereo {d['stereo']['rms_px']:.2f} px, "
+              f"rows off {d['stereo']['epipolar_median_px']:.2f} px, coverage {min(d['left']['coverage'], d['right']['coverage']):.0%}")
+    print("PASS" if res.passed else "FAIL: " + "; ".join(res.reasons))
+    res.save(a.out)
+    print(f"wrote {a.out}")
+    return 0 if res.passed else 2
+
+
+def cmd_check(a):
+    cal = load_calibration(a.calib)
+    spec = BoardSpec.from_dict(cal["board"])
+    det = BoardDetector(spec)
+    stats = PairingStats()
+    views, size, _, _ = collect_views(iter_stereo(**_stereo_src(a, stats), step=a.step), det)
+    rep = quick_check(cal, views, size, CheckThresholds())
+    rep["pairing"] = _pairing_note(stats)
+    if "rotation_drift_deg" in rep:
+        print(f"rotation drift {rep['rotation_drift_deg']:.3f} deg, baseline {rep['baseline_mm_saved']:.2f} -> "
+              f"{rep['baseline_mm_now']:.2f} mm, cross error {rep['cross_err_median_px']:.2f} px")
+    print(("PASS. " if rep["passed"] else "FAIL. ") + rep.get("action", "") + (" " + "; ".join(rep["reasons"]) if rep["reasons"] else ""))
+    _write(a.out, rep)
+    return 0 if rep["passed"] else 2
+
+
+def _mono_codes(video, sbs_flag, ts, fps):
+    def frames():
+        for i, t, img in iter_frames(video, ts, fps):
+            yield i, t, (img[:, : img.shape[1] // 2] if sbs_flag else img)
+    return read_codes(frames())
+
+
+def cmd_sync(a):
+    ta, ca = _mono_codes(a.a, a.a_sbs, a.a_timestamps, a.a_fps)
+    tb, cb = _mono_codes(a.b, a.b_sbs, a.b_timestamps, a.b_fps)
+    r = estimate_offset(ta, ca, tb, cb, period_ms=a.period_ms, coarse_offset_s=a.coarse_offset_s)
+    print(f"headset B clock = headset A clock {r.offset_ms:+.1f} ms  (+/- {r.std_err_ms:.1f} ms, worst case {r.bound_ms:.1f} ms); "
+          f"{r.n_transitions} transitions over {r.span_s:.1f} s")
+    for n in r.notes:
+        print("note:", n)
+    rep = {"schema": "duet.headset_sync/1", "a": str(a.a), "b": str(a.b), **r.to_dict(),
+           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
+           "how_to_use": "t_B = t_A + offset_ms / 1000"}
+    ok = r.n_transitions >= 30 and r.span_s >= 5
+    rep["passed"] = ok
+    _write(a.out, rep)
+    return 0 if ok else 2
+
+
+def cmd_drift(a):
+    s = json.loads(Path(a.start).read_text())
+    e = json.loads(Path(a.end).read_text())
+    from .sync import OffsetResult
+    fields = OffsetResult.__dataclass_fields__
+    rs = OffsetResult(**{k: s[k] for k in fields})
+    re_ = OffsetResult(**{k: e[k] for k in fields})
+    out = drift_between_sessions(rs, a.start_time_a_s, re_, a.end_time_a_s)
+    print(f"clock drift {out['drift_ppm']:+.1f} ppm")
+    _write(a.out, out)
+    return 0
+
+
+def cmd_lr_sync(a):
+    cl, cr = [], []
+    from .sync import CodeReader
+    reader = CodeReader()
+    stats = PairingStats()
+    for _, _, L, R in iter_stereo(**_stereo_src(a, stats), step=1):
+        a_ = reader.read(L)
+        b_ = reader.read(R)
+        cl.append(-1 if a_ is None else a_)
+        cr.append(-1 if b_ is None else b_)
+    rep = lr_consistency(cl, cr)
+    rep["pairing"] = _pairing_note(stats)
+    ok = rep["mismatch_rate"] is not None and rep["mismatch_rate"] < 0.05
+    if rep["pairing"]["lr_skew_max_ms"] is not None:
+        print(f"left/right timestamp skew median {rep['pairing']['lr_skew_median_ms']:.2f} ms, max {rep['pairing']['lr_skew_max_ms']:.2f} ms")
+    print(f"left/right read different codes on {rep['mismatch_rate']:.1%} of {rep['frames_both_decoded']} frames"
+          if rep["mismatch_rate"] is not None else "sync screen not seen by both cameras")
+    print("PASS" if ok else "FAIL: left and right cameras may not be triggered together")
+    rep["passed"] = ok
+    _write(a.out, rep)
+    return 0 if ok else 2
+
+
+def cmd_demo(a):
+    """Write synthetic recordings in the production headset's format.
+
+    Calibration comes as two separately encoded files (left, right) with a
+    timestamp sidecar each, and the right encoder drops one frame, exactly
+    the case the timestamp pairing exists for.
+    """
+    import cv2
+    from .synth import SynthClock, SynthRig, render_calibration_session, render_sync_video
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    spec = BoardSpec()
+    spec.save(out / "board.json")
+    rig = SynthRig()
+    serial = "HB-DEMO"
+    wl = cv2.VideoWriter(str(out / f"{serial}_calib_L.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 60, rig.size)
+    wr = cv2.VideoWriter(str(out / f"{serial}_calib_R.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 60, rig.size)
+    tl, tr = [], []
+    t0 = 1_000_000_000  # host clock ns at the first frame
+    for i, _, L, R in render_calibration_session(spec, rig, a.views, seed=1):
+        t = t0 + int(i * 1e9 / 60)
+        wl.write(L); tl.append(t)
+        if i == a.views // 2:
+            continue  # right encoder drops a frame
+        wr.write(R); tr.append(t + 300_000)  # 0.3 ms exposure skew, within the 1 ms spec
+    wl.release(); wr.release()
+    for name, ts in (("L", tl), ("R", tr)):
+        rows = ["# wall_clock_at_start_ns=1796500000000000000", "frame,t_host_ns"] + [f"{k},{t}" for k, t in enumerate(ts)]
+        (out / f"{serial}_calib_{name}.ts.csv").write_text("\n".join(rows))
+    A = SynthClock(fps=60.0, offset_s=1000.0, phase_s=0.004)
+    B = SynthClock(fps=59.94, offset_s=1000.0 + 2.5, phase_s=0.011)
+    for name, clk, start in (("HB-A", A, 50.0), ("HB-B", B, 50.4)):
+        ts = render_sync_video(out / f"{name}_sync_L.mp4", clk, start, 10)
+        rows = ["frame,t_host_ns"] + [f"{k},{int(t * 1e9)}" for k, t in enumerate(ts)]
+        (out / f"{name}_sync_L.ts.csv").write_text("\n".join(rows))
+    print(f"wrote demo data to {out}. Truth: baseline 60.0 mm, one dropped right frame, headset B clock = A + 2500.0 ms")
+    print(f"  duetcal calibrate --board {out}/board.json --serial {serial} --step 1 "
+          f"--left {out}/{serial}_calib_L.mp4 --left-timestamps {out}/{serial}_calib_L.ts.csv "
+          f"--right {out}/{serial}_calib_R.mp4 --right-timestamps {out}/{serial}_calib_R.ts.csv --out {out}/calib.json")
+    print(f"  duetcal sync --a {out}/HB-A_sync_L.mp4 --a-timestamps {out}/HB-A_sync_L.ts.csv "
+          f"--b {out}/HB-B_sync_L.mp4 --b-timestamps {out}/HB-B_sync_L.ts.csv --coarse-offset-s 2 --out {out}/sync.json")
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="duetcal", description="Duet headset calibration and sync")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("board", help="write a printable ChArUco board PDF + spec JSON")
+    b.add_argument("--out", default="duet_board.pdf")
+    b.add_argument("--page", default="A3")
+    b.add_argument("--squares-x", type=int, default=11)
+    b.add_argument("--squares-y", type=int, default=8)
+    b.add_argument("--square-mm", type=float, default=30.0)
+    b.add_argument("--marker-mm", type=float, default=22.0)
+    b.add_argument("--dictionary", default="DICT_5X5_250")
+    b.set_defaults(fn=cmd_board)
+
+    s = sub.add_parser("sync-page", help="write the HTML sync display for a phone")
+    s.add_argument("--out", default="duet_sync.html")
+    s.add_argument("--period-ms", type=float, default=DEFAULT_PERIOD_MS)
+    s.set_defaults(fn=cmd_sync_page)
+
+    c = sub.add_parser("calibrate", help="full stereo calibration from a recording of the board")
+    c.add_argument("--board", help="board spec JSON from the board command")
+    c.add_argument("--measured-square-mm", type=float, help="caliper-measured square size on the print")
+    _add_stereo_args(c)
+    c.add_argument("--model", choices=["standard", "rational"], default="rational")
+    c.add_argument("--serial")
+    c.add_argument("--expected-baseline-mm", type=float)
+    c.add_argument("--baseline-tol-mm", type=float, default=2.0)
+    c.add_argument("--out", default="calibration.json")
+    c.set_defaults(fn=cmd_calibrate)
+
+    k = sub.add_parser("check", help="quick drift check against a saved calibration")
+    k.add_argument("--calib", required=True)
+    _add_stereo_args(k)
+    k.add_argument("--out", default="check.json")
+    k.set_defaults(fn=cmd_check)
+
+    y = sub.add_parser("sync", help="clock offset between two headsets from the sync screen")
+    for who in ("a", "b"):
+        y.add_argument(f"--{who}", required=True, help=f"headset {who.upper()} video (left camera or side by side)")
+        y.add_argument(f"--{who}-sbs", action="store_true", help="video is side by side; use the left half")
+        y.add_argument(f"--{who}-timestamps")
+        y.add_argument(f"--{who}-fps", type=float)
+    y.add_argument("--period-ms", type=float, default=DEFAULT_PERIOD_MS)
+    y.add_argument("--coarse-offset-s", type=float, default=0.0, help="rough t_B - t_A from device clocks (within +/-35 s)")
+    y.add_argument("--out", default="sync.json")
+    y.set_defaults(fn=cmd_sync)
+
+    d = sub.add_parser("drift", help="clock drift from a start-of-shift and end-of-shift sync")
+    d.add_argument("--start", required=True)
+    d.add_argument("--end", required=True)
+    d.add_argument("--start-time-a-s", type=float, required=True)
+    d.add_argument("--end-time-a-s", type=float, required=True)
+    d.add_argument("--out")
+    d.set_defaults(fn=cmd_drift)
+
+    l = sub.add_parser("lr-sync", help="check left/right cameras in one headset fire together")
+    _add_stereo_args(l)
+    l.add_argument("--out")
+    l.set_defaults(fn=cmd_lr_sync)
+
+    m = sub.add_parser("demo", help="write synthetic test recordings with known answers")
+    m.add_argument("--out", default="demo_data")
+    m.add_argument("--views", type=int, default=40)
+    m.set_defaults(fn=cmd_demo)
+
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
