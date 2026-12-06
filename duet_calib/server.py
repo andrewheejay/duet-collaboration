@@ -16,7 +16,9 @@ API (all JSON)
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
+import os
 import re
 import urllib.parse
 from http import HTTPStatus
@@ -28,6 +30,8 @@ from .fleet import (Store, certificate, classify, headset_status, iso, parse_iso
 from .jobs import Processor
 
 WEB = Path(__file__).parent / "web"
+log = logging.getLogger(__name__)
+STALL_AFTER_S = 600   # an incomplete upload untouched this long is stalled, not "checking"
 
 
 class App:
@@ -38,24 +42,43 @@ class App:
         self.proc = Processor(self.store, self.inbox)
 
     # views ---------------------------------------------------------------
+    def pending_for(self, serial: str, sessions: list[dict], last_report: str, settings: dict) -> list[dict]:
+        """This headset's unprocessed uploads: the one definition of "pending"
+        shared by the dashboard, the detail page and the kiosk.
+
+        An incomplete session last touched more than STALL_AFTER_S ago (or older
+        than the headset's last report) is not in flight: it is reported as
+        state "stalled" so it surfaces as a problem, never a spinner."""
+        now = utcnow().timestamp()
+        out = []
+        for s in sessions:
+            if serial not in s["serials"] or s["state"] == "done":
+                continue
+            if s["state"] == "error" and s["recorded_utc"] < last_report:
+                continue                                    # superseded by a later report
+            if s["state"] == "new" and not settings.get("auto_process"):
+                continue                                    # "new" only moves when auto is on
+            if s["state"] == "incomplete" and (s["recorded_utc"] < last_report
+                                               or now - _last_touch(s, now) > STALL_AFTER_S):
+                s = {**s, "state": "stalled"}
+            out.append(s)
+        return out
+
     def headset_summary(self, serial: str, sessions: list[dict] | None = None, pairs: list[dict] | None = None) -> dict:
         reps = self.store.reports(serial)
         settings = self.store.settings()
-        st = headset_status(reps, float(settings["check_due_hours"]))
+        st = headset_status(reps, settings["check_due_hours"])
         sessions = self.proc.snapshot() if sessions is None else sessions
         pairs = self.store.pairs() if pairs is None else pairs
         last_report = reps[-1]["_meta"]["recorded_utc"] if reps else ""
-        # Unprocessed uploads for this headset that are newer than its last report.
-        pending = [s for s in sessions if serial in s["serials"] and s["state"] != "done"
-                   and (s["state"] != "error" or s["recorded_utc"] >= last_report)
-                   and (s["state"] != "new" or settings.get("auto_process"))]  # "new" only moves when auto is on
+        pending = self.pending_for(serial, sessions, last_report, settings)
         # A failed sync only matters while it is the latest sync and still recent.
         last_sync = None
         for p in pairs:
             if serial in (p["a"], p["b"]) and p["syncs"]:
                 cand = p["syncs"][-1]
                 age_h = (utcnow() - parse_iso(cand["_meta"]["recorded_utc"])).total_seconds() / 3600
-                if age_h <= float(settings["check_due_hours"]) and (last_sync is None or
+                if age_h <= settings["check_due_hours"] and (last_sync is None or
                         cand["_meta"]["recorded_utc"] > last_sync["_meta"]["recorded_utc"]):
                     last_sync = cand
         ws = windows(reps)
@@ -67,7 +90,7 @@ class App:
         return {
             "serial": serial, "status": st,
             "worker": worker_state(st, pending, last_sync, settings.get("supervisor_name") or ""),
-            "baseline_mm": cal["stereo"]["baseline_mm"] if cal else None,
+            "baseline_mm": (cal.get("stereo") or {}).get("baseline_mm"),
             "last_check": _slim(checks[-1]) if checks else None,
             "n_checks": len(checks), "hours": hours,
         }
@@ -90,13 +113,27 @@ class App:
 
     def headset(self, serial: str) -> dict:
         reps = self.store.reports(serial)
+        settings = self.store.settings()
+        last_report = reps[-1]["_meta"]["recorded_utc"] if reps else ""
         return {
             "serial": serial,
-            "status": headset_status(reps, float(self.store.settings()["check_due_hours"])),
+            "status": headset_status(reps, settings["check_due_hours"]),
             "windows": windows(reps),
             "reports": [_slim(r) for r in reps],
-            "pending": [s for s in self.proc.snapshot() if serial in s["serials"] and s["state"] != "done"],
+            "pending": self.pending_for(serial, self.proc.snapshot(), last_report, settings),
         }
+
+
+def _last_touch(s: dict, default: float) -> float:
+    """Newest file change among a session's files (epoch s); ``default`` if none can be read."""
+    times = []
+    for cams in s["files"].values():
+        for f in cams.values():
+            try:
+                times.append(os.stat(f).st_mtime)
+            except OSError:
+                pass
+    return max(times, default=default)
 
 
 def _slim(r: dict) -> dict:
@@ -159,6 +196,9 @@ def make_handler(app: App):
                         return self._error(404, str(e).strip("'"))
                     except ValueError as e:
                         return self._error(400, str(e))
+                    except Exception as e:   # a bug must show up as an error, not a dropped connection
+                        log.exception("%s %s failed", method, path)
+                        return self._error(500, f"internal error: {type(e).__name__}: {e}")
             if method == "GET":
                 return self.static(path)
             self._error(404, "not found")
@@ -215,25 +255,11 @@ def make_handler(app: App):
 
         def post_settings(self):
             body = self._body()
-            clean = {}
-            for k, v in body.items():
-                if k in ("measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours"):
-                    clean[k] = None if v in (None, "") else float(v)
-                elif k == "step":
-                    clean[k] = max(1, int(v))
-                elif k == "auto_process":
-                    clean[k] = bool(v)
-                elif k == "model":
-                    if v not in ("rational", "standard"):
-                        raise ValueError("model must be rational or standard")
-                    clean[k] = v
-                elif k == "supervisor_name":
-                    clean[k] = str(v or "").strip()[:40]
-                elif k == "board_json":
-                    if v and not Path(v).exists():
-                        raise ValueError(f"board file {v} does not exist")
-                    clean[k] = v or None
-            self._json(app.store.update_settings(clean))
+            if not isinstance(body, dict):
+                raise ValueError("settings must be a JSON object")
+            if body.get("board_json") and not Path(body["board_json"]).exists():
+                raise ValueError(f"board file {body['board_json']} does not exist")
+            self._json(app.store.update_settings(body))   # schema-validated; ValueError -> 400
 
         def static(self, path):
             if path in ("", "/"):
