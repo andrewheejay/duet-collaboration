@@ -35,7 +35,12 @@ function sessionPill(s) {
   // else is shown neutrally with its own name, never as a failure.
   const known = ((STATE && STATE.session_states) || {})[s.state];
   if (known) return pill(known[0], known[1], known[2]);
-  if (s.state === "done") return s.result && s.result.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail");
+  if (s.state === "done") {
+    if (s.result && s.result.passed) return pill("good", "check", "Pass");
+    // A capture that measured nothing is a retry, not a failure (same rule as the headset page).
+    if (s.result && s.result.fix === "redo") return pill("neutral", "redo", "Retry");
+    return pill("critical", "x", "Fail");
+  }
   return pill("neutral", "dot", s.state || "Unknown");
 }
 const hasMeasurement = (r) => (r.measured !== undefined ? !!r.measured : r.rotation_drift_deg !== undefined);

@@ -76,6 +76,8 @@ def test_check_that_could_not_see_the_board_says_do_it_again(tmp_path):
     rep = json.loads((p.store.root / job["report"]).read_text())
     assert classify(rep) == "redo"
     assert rep["action"] == "Do the 20-second board check again"
+    # The inbox reads the ledger, so the classification must be recorded there too.
+    assert p.store.ledger()["check:HB-0001:k1"]["fix"] == "redo"
 
 
 @pytest.mark.parametrize("kind,passed,measured,expect", [

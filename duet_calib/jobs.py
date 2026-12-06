@@ -317,8 +317,8 @@ class Processor:
             rep = json.loads(path.read_text())
             state = "done"
             j.update(state=state, message=("PASS" if rep.get("passed") else "FAIL"), fraction=1.0,
-                     passed=bool(rep.get("passed")), report=str(path.relative_to(self.store.root)))
-            self.store.mark(key, fingerprint=s.fingerprint, state=state, passed=bool(rep.get("passed")),
+                     passed=bool(rep.get("passed")), fix=classify(rep), report=str(path.relative_to(self.store.root)))
+            self.store.mark(key, fingerprint=s.fingerprint, state=state, passed=bool(rep.get("passed")), fix=j["fix"],
                             report=j["report"], processed_utc=iso(utcnow()), error=None)
         except NotReady as e:
             # Not an outcome: leave the ledger alone so a restart or a new calibration retries it.
