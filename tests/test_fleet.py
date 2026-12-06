@@ -6,7 +6,7 @@ import urllib.request
 
 import pytest
 
-from duet_calib.fleet import (certificate, classify, headset_status, pair_drift, scan_inbox, windows,
+from duet_calib.fleet import (Store, certificate, classify, headset_status, pair_drift, scan_inbox, windows,
                               worker_state)
 
 T0 = dt.datetime(2026, 12, 1, 8, tzinfo=dt.timezone.utc)
@@ -131,10 +131,86 @@ def test_certificate_names_the_calibration_for_certified_hours():
     assert list(cert["calibrations"]) == ["cal0"]
 
 
+def sync(h, offset_ms, boot_a=-1000.0, boot_b=-1002.5):
+    return {"passed": True, "a": "HB-1", "b": "HB-2", "offset_ms": offset_ms,
+            "_meta": {"id": f"s{h}", "recorded_utc": at(h), "host_minus_wall_s": {"HB-1": boot_a, "HB-2": boot_b}}}
+
+
 def test_pair_drift_from_two_syncs():
-    s0 = {"passed": True, "offset_ms": 2500.0, "_meta": {"id": "a", "recorded_utc": at(0)}}
-    s1 = {"passed": True, "offset_ms": 2500.0 + 0.020 * 3600 * 24, "_meta": {"id": "b", "recorded_utc": at(24)}}
+    s0, s1 = sync(0, 2500.0), sync(24, 2500.0 + 0.020 * 3600 * 24)
     assert pair_drift([s0, s1])[0]["drift_ppm"] == pytest.approx(20.0)
+
+
+def test_pair_drift_refuses_to_compare_across_a_reboot():
+    day1, day2 = sync(0, 2500.0), sync(24, 2500.0 + 0.020 * 3600 * 24)
+    rebooted = sync(48, 987654.0, boot_a=-1000.0 - 40000, boot_b=-1002.5)  # HB-1 restarted
+    d = pair_drift([day1, day2, rebooted, sync(72, 987654.0 + 0.020 * 3600 * 24, boot_a=-41000.0)])
+    assert [r["drift_ppm"] is None for r in d] == [False, True, False]
+    assert d[0]["drift_ppm"] == pytest.approx(20.0)
+    assert "restarted" in d[1]["reason"]
+    assert d[2]["drift_ppm"] == pytest.approx(20.0)  # same boot again after the restart
+    # Reports from before boot tracking cannot be proven comparable.
+    old = {"passed": True, "a": "HB-1", "b": "HB-2", "offset_ms": 1.0, "_meta": {"id": "o", "recorded_utc": at(1)}}
+    assert pair_drift([old, sync(2, 2.0)])[0]["drift_ppm"] is None
+
+
+def test_sidecar_units_give_one_anchor(tmp_path):
+    """read_sidecar_anchor and load_timestamps share one parser, so ns, us, ms and s sidecars agree."""
+    from duet_calib.fleet import read_sidecar_anchor
+    from duet_calib.io import load_timestamps
+
+    wall = "# wall_clock_at_start_ns=1796500000000000000\n"
+    variants = {"ns": ("frame,t_host_ns", 5_000_000_000), "us": ("frame,t_host_us", 5_000_000),
+                "ms": ("frame,t_ms", 5_000), "s": ("frame,t_s", 5)}
+    for unit, (header, first) in variants.items():
+        p = tmp_path / f"{unit}.ts.csv"
+        p.write_text(f"{wall}{header}\n0,{first}\n1,{first + (16_666_667 if unit == 'ns' else 0)}\n")
+        assert read_sidecar_anchor(p) == (1796500000000000000, 5_000_000_000), unit
+        assert load_timestamps(p)[0] == pytest.approx(5.0)
+    bare = tmp_path / "bare.ts.csv"
+    bare.write_text(wall + "5.0\n5.1\n")
+    assert read_sidecar_anchor(bare) == (1796500000000000000, 5_000_000_000)
+
+
+def _sync_clips(d, serial, tag, wall_s, host_s=5.0):
+    (d / f"{serial}_sync_{tag}_L.mp4").write_bytes(b"x")
+    (d / f"{serial}_sync_{tag}_L.ts.csv").write_text(
+        f"# wall_clock_at_start_ns={int(wall_s * 1e9)}\nframe,t_host_ns\n0,{int(host_s * 1e9)}\n")
+
+
+def test_two_pairs_can_share_a_sync_tag(tmp_path):
+    w = T0.timestamp()
+    for serial, t in (("HB-1", w), ("HB-2", w + 5), ("HB-3", w + 3600), ("HB-4", w + 3605)):
+        _sync_clips(tmp_path, serial, "d2start", t)
+    # Known pairs split them.
+    s = {x.key: x for x in scan_inbox(tmp_path, known_pairs=[("HB-1", "HB-4"), ("HB-2", "HB-3")])}
+    assert set(s) == {"sync:d2start:HB-1+HB-4", "sync:d2start:HB-2+HB-3"} and all(x.complete for x in s.values())
+    # With one known pair, the two left over are a pair.
+    s = {x.key: x for x in scan_inbox(tmp_path, known_pairs=[("HB-1", "HB-2")])}
+    assert set(s) == {"sync:d2start:HB-1+HB-2", "sync:d2start:HB-3+HB-4"}
+    # With nothing known, two separate recording bursts still pair up.
+    s = {x.key: x for x in scan_inbox(tmp_path)}
+    assert set(s) == {"sync:d2start:HB-1+HB-2", "sync:d2start:HB-3+HB-4"} and all(x.complete for x in s.values())
+
+
+def test_ambiguous_shared_tag_says_what_to_rename(tmp_path):
+    w = T0.timestamp()
+    for i, serial in enumerate(["HB-1", "HB-2", "HB-3", "HB-4"]):
+        _sync_clips(tmp_path, serial, "d2start", w + i * 10)  # evenly spaced: no clear pairing
+    (x,) = scan_inbox(tmp_path)
+    assert not x.complete and "own tag" in x.problems[0] and "HB-4" in x.problems[0]
+
+
+def test_processor_passes_known_pairs_to_the_scan(tmp_path):
+    from duet_calib.jobs import Processor
+
+    store = Store(tmp_path / "data")
+    store.update_settings({"pairs": [["HB-1", "HB-4"], ["HB-2", "HB-3"]]})
+    w = T0.timestamp()
+    (tmp_path / "inbox").mkdir()
+    for i, serial in enumerate(["HB-1", "HB-2", "HB-3", "HB-4"]):
+        _sync_clips(tmp_path / "inbox", serial, "d2start", w + i * 10)
+    assert all(x.complete for x in Processor(store, tmp_path / "inbox").scan())
 
 
 def test_inbox_grouping(tmp_path):

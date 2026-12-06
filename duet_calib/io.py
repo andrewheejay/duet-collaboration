@@ -11,6 +11,8 @@ from typing import Iterator
 import cv2
 import numpy as np
 
+from .sidecar import read_sidecar
+
 IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
 
@@ -23,26 +25,7 @@ def load_timestamps(path: str | Path | None) -> np.ndarray | None:
     'ns' set the unit; otherwise seconds. With a ``frame`` column, missing
     frame numbers become NaN so indices still line up with the video.
     """
-    if path is None:
-        return None
-    lines = [l.strip() for l in Path(path).read_text().splitlines()]
-    lines = [l for l in lines if l and not l.startswith("#")]
-    header = lines[0].lower()
-    if not any(ch.isalpha() for ch in header):
-        return np.array([float(r.split(",")[-1]) for r in lines])
-    cols = [c.strip() for c in header.split(",")]
-    tcol = next((i for i, c in enumerate(cols) if c.startswith("t") or "time" in c), len(cols) - 1)
-    name = cols[tcol]
-    scale = 1e-3 if "ms" in name else 1e-6 if "us" in name else 1e-9 if "ns" in name else 1.0
-    rows = [r.split(",") for r in lines[1:]]
-    t = np.array([float(r[tcol]) for r in rows]) * scale
-    if "frame" in cols:
-        fcol = cols.index("frame")
-        idx = np.array([int(r[fcol]) for r in rows])
-        out = np.full(int(idx.max()) + 1, np.nan)
-        out[idx] = t
-        return out
-    return t
+    return None if path is None else read_sidecar(path)[0]
 
 
 def _iter_video(path: Path) -> Iterator[tuple[int, float | None, np.ndarray]]:

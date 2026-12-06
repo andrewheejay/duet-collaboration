@@ -19,7 +19,8 @@ from .board import BoardSpec
 from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
 from .check import CheckThresholds, quick_check
 from .detect import BoardDetector
-from .fleet import Session, Store, classify, iso, read_sidecar_anchor, report_id, scan_inbox, utcnow
+from .fleet import (Session, Store, boot_offset_s, classify, iso, known_pairs, read_sidecar_anchor, report_id,
+                    scan_inbox, utcnow)
 from .io import PairingStats, iter_frames, iter_stereo
 from .sync import estimate_offset, read_codes
 
@@ -180,7 +181,7 @@ def run_sync(session: Session, store: Store, settings: dict, progress) -> Path:
         rep["notes"] = list(rep.get("notes", [])) + notes
         rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
         rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
-    rep["_meta"] = _meta(session)
+    rep["_meta"] = _meta(session, host_minus_wall_s={a: boot_offset_s(anc_a), b: boot_offset_s(anc_b)})
     return _file_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep, store)
 
 
@@ -202,7 +203,7 @@ class Processor:
 
     # scanning -----------------------------------------------------------
     def scan(self) -> list[Session]:
-        found = scan_inbox(self.inbox)
+        found = scan_inbox(self.inbox, known_pairs(self.store))
         with self._lock:
             self.sessions = {s.key: s for s in found}
         return found

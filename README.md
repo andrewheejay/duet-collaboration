@@ -38,7 +38,7 @@ Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, 
 
 Failures are split by who fixes them. A check that never saw the board is a **retry**: the worker redoes it, and it does not mark any hours as affected, because it measured nothing. A check that measured movement means **swap**: the headset leaves the floor for recalibration. After two retries in a row, the screen tells the worker to get the supervisor. Set the supervisor's name in Setup.
 
-**Upload names.** `<SERIAL>_<calib|check|sync>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores. Two headsets whose sync clips share a tag are treated as a pair.
+**Upload names.** `<SERIAL>_<calib|check|sync>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores. Two headsets whose sync clips share a tag are treated as a pair. If two pairs use the same tag, the dashboard separates them using pairs it has synced before and the `pairs` setting (`[["HB-0041", "HB-0042"], ...]`), then by recording time; if it still cannot tell, the inbox says which tag is ambiguous. The fix is to give each pair its own tag (`d2start-1`, `d2start-2`) on every clip of that pair. Sync offsets are only compared (for clock drift) between syncs in the same boot of both headsets; after a restart the Pairs page shows no drift until two syncs exist in the new boot.
 
 **Purchasability.** Every passing check or calibration is a point where the headset is known to be good. The time between two consecutive points is a window:
 

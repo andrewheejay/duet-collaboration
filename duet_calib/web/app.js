@@ -341,7 +341,7 @@ function viewPairs() {
   if (!ps.length && !pending.length) {
     return `<div class="page-head"><div><h1>Pairs</h1></div></div><div class="card empty"><h2>No pair syncs yet</h2>
       <p>At the start and end of each shift both workers look at the sync page on a phone for 10 seconds.<br>
-      Upload <code>HB-0041_sync_d2start_L.mp4</code> and <code>HB-0042_sync_d2start_L.mp4</code> (same tag) and they are matched as a pair.</p></div>`;
+      Upload <code>HB-0041_sync_d2start_L.mp4</code> and <code>HB-0042_sync_d2start_L.mp4</code> (same tag) and they are matched as a pair. If two pairs use the same tag, give each pair its own (e.g. d2start-1, d2start-2).</p></div>`;
   }
   return `<div class="page-head"><div><h1>Pairs</h1><p>Clock offset between the two headsets of a pair, so their recordings line up to the frame.</p></div></div>
   <div class="stack">
@@ -354,8 +354,8 @@ function viewPairs() {
       <div class="strip" style="grid-template-columns:repeat(3,1fr);margin:14px 0">
         <div class="stat"><div class="muted small">Offset (B − A)</div><div class="v">${last ? fmt(last.offset_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
         <div class="stat"><div class="muted small">Uncertainty</div><div class="v">${last ? "± " + fmt(last.std_err_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
-        <div class="stat"><div class="muted small">Clock drift</div><div class="v">${dr ? fmt(dr.drift_ppm, 1) : "–"}<span class="small muted"> ppm</span></div>
-          <div class="small muted">${dr ? `over ${hrs(dr.hours)}, ≈ ${fmt(Math.abs(dr.drift_ppm) * 3.6, 0)} ms per hour` : "needs two syncs"}</div></div>
+        <div class="stat"><div class="muted small">Clock drift</div><div class="v">${dr && dr.drift_ppm != null ? fmt(dr.drift_ppm, 1) : "–"}<span class="small muted"> ppm</span></div>
+          <div class="small muted">${!dr ? "needs two syncs" : dr.drift_ppm == null ? esc(dr.reason || "not comparable") : `over ${hrs(dr.hours)}, ≈ ${fmt(Math.abs(dr.drift_ppm) * 3.6, 0)} ms per hour`}</div></div>
       </div>
       <table><thead><tr><th>Result</th><th class="num">Recorded</th><th>Tag</th><th class="num">Offset</th><th class="num">± err</th><th class="num">Code changes</th><th>Notes</th></tr></thead><tbody>
       ${[...p.syncs].reverse().map((s) => `<tr><td>${s.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail")}</td>
@@ -405,7 +405,7 @@ function viewSetup() {
 HB-0042_calib_L.mp4
 HB-0042_check_d2start_R.mp4
 HB-0041_sync_d2start_L.mp4</pre>
-      <p class="small muted">Tags have no underscores. Two headsets with sync clips under the same tag are one pair. Each sidecar starts with <code># wall_clock_at_start_ns=…</code> so results land at the right time.</p></div>
+      <p class="small muted">Tags have no underscores. Two headsets with sync clips under the same tag are one pair; if two pairs would share a tag, give each pair its own (or list the pairs in settings). Each sidecar starts with <code># wall_clock_at_start_ns=…</code> so results land at the right time.</p></div>
   </div></div>`;
 }
 
