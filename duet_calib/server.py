@@ -11,6 +11,7 @@ API (all JSON)
   POST /api/run        {"key": ...}       process an inbox session now
   POST /api/settings   {...}              change settings
   GET  /api/assets/board.pdf | sync.html  printable board, phone sync page
+  GET  /kiosk[?serials=A,B]               full-screen worker view for a dock station
 """
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .fleet import Store, certificate, headset_status, iso, parse_iso, to_jsonable, utcnow, windows
+from .fleet import (Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable, utcnow, windows,
+                    worker_state)
 from .jobs import Processor
 
 WEB = Path(__file__).parent / "web"
@@ -36,9 +38,26 @@ class App:
         self.proc = Processor(self.store, self.inbox)
 
     # views ---------------------------------------------------------------
-    def headset_summary(self, serial: str) -> dict:
+    def headset_summary(self, serial: str, sessions: list[dict] | None = None, pairs: list[dict] | None = None) -> dict:
         reps = self.store.reports(serial)
-        st = headset_status(reps, float(self.store.settings()["check_due_hours"]))
+        settings = self.store.settings()
+        st = headset_status(reps, float(settings["check_due_hours"]))
+        sessions = self.proc.snapshot() if sessions is None else sessions
+        pairs = self.store.pairs() if pairs is None else pairs
+        last_report = reps[-1]["_meta"]["recorded_utc"] if reps else ""
+        # Unprocessed uploads for this headset that are newer than its last report.
+        pending = [s for s in sessions if serial in s["serials"] and s["state"] != "done"
+                   and (s["state"] != "error" or s["recorded_utc"] >= last_report)
+                   and (s["state"] != "new" or settings.get("auto_process"))]  # "new" only moves when auto is on
+        # A failed sync only matters while it is the latest sync and still recent.
+        last_sync = None
+        for p in pairs:
+            if serial in (p["a"], p["b"]) and p["syncs"]:
+                cand = p["syncs"][-1]
+                age_h = (utcnow() - parse_iso(cand["_meta"]["recorded_utc"])).total_seconds() / 3600
+                if age_h <= float(settings["check_due_hours"]) and (last_sync is None or
+                        cand["_meta"]["recorded_utc"] > last_sync["_meta"]["recorded_utc"]):
+                    last_sync = cand
         ws = windows(reps)
         cal = next((r for r in reversed(reps) if r["_meta"]["kind"] == "calib" and r.get("passed")), None)
         checks = [r for r in reps if r["_meta"]["kind"] == "check"]
@@ -47,6 +66,7 @@ class App:
             hours[w["status"]] = hours.get(w["status"], 0) + (parse_iso(w["end"]) - parse_iso(w["start"])).total_seconds() / 3600
         return {
             "serial": serial, "status": st,
+            "worker": worker_state(st, pending, last_sync, settings.get("supervisor_name") or ""),
             "baseline_mm": cal["stereo"]["baseline_mm"] if cal else None,
             "last_check": _slim(checks[-1]) if checks else None,
             "n_checks": len(checks), "hours": hours,
@@ -54,6 +74,7 @@ class App:
 
     def state(self) -> dict:
         sessions = self.proc.snapshot()
+        pairs = self.store.pairs()
         serials = set(self.store.serials())
         for s in sessions:
             serials.update(s["serials"])
@@ -61,10 +82,10 @@ class App:
             "now": iso(utcnow()),
             "inbox": str(self.inbox),
             "settings": self.store.settings(),
-            "headsets": [self.headset_summary(s) for s in sorted(serials)],
+            "headsets": [self.headset_summary(s, sessions, pairs) for s in sorted(serials)],
             "sessions": sessions,
             "pairs": [{"a": p["a"], "b": p["b"], "syncs": [_slim(s) for s in p["syncs"]], "drift": p["drift"]}
-                      for p in self.store.pairs()],
+                      for p in pairs],
         }
 
     def headset(self, serial: str) -> dict:
@@ -82,6 +103,7 @@ def _slim(r: dict) -> dict:
     """A report without the bulky per-frame arrays, for the UI."""
     drop = {"frames", "rectification"}
     out = {k: v for k, v in r.items() if k not in drop}
+    out["fix"] = classify(r)
     if "stereo" in out:
         out["stereo"] = {k: v for k, v in out["stereo"].items() if k != "frames_used"}
     return out
@@ -205,6 +227,8 @@ def make_handler(app: App):
                     if v not in ("rational", "standard"):
                         raise ValueError("model must be rational or standard")
                     clean[k] = v
+                elif k == "supervisor_name":
+                    clean[k] = str(v or "").strip()[:40]
                 elif k == "board_json":
                     if v and not Path(v).exists():
                         raise ValueError(f"board file {v} does not exist")
@@ -214,6 +238,8 @@ def make_handler(app: App):
         def static(self, path):
             if path in ("", "/"):
                 path = "/index.html"
+            elif path in ("/kiosk", "/kiosk/"):
+                path = "/kiosk.html"
             p = (WEB / path.lstrip("/")).resolve()
             if WEB.resolve() not in p.parents or not p.is_file():
                 return self._error(404, "not found")

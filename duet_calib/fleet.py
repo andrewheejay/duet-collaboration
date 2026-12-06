@@ -225,6 +225,7 @@ DEFAULT_SETTINGS = {
     "step": 3,                        # use every Nth frame
     "check_due_hours": 14.0,          # a check older than this means "check due"
     "auto_process": True,
+    "supervisor_name": "",            # shown to workers: "give this one to <name>"
 }
 
 
@@ -344,6 +345,36 @@ def report_id(kind: str, recorded_utc: str, tag: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# What kind of failure is it?
+# --------------------------------------------------------------------------
+REDO_BOARD = ("The cameras barely saw the board. Hold it 25 to 55 cm from your face in good light, "
+              "keep it still, and keep it in view for the full 20 seconds.")
+REDO_SYNC = "Both of you look at the sync screen together for 10 seconds, close enough to fill your view."
+
+
+def classify(r: dict) -> str:
+    """Who has to act on this report?
+
+    ok          nothing to do
+    redo        the capture was bad and measured nothing (board not seen,
+                sync screen not seen). The worker just does it again. Not
+                evidence about the headset, so it does not touch the windows.
+    swap        the measurement worked and the cameras have moved. Take the
+                headset out of use; a technician recalibrates it.
+    supervisor  something only a supervisor or technician can fix (a full
+                calibration failed).
+    """
+    if r.get("passed"):
+        return "ok"
+    kind = r.get("_meta", {}).get("kind")
+    if kind == "check":
+        return "swap" if "rotation_drift_deg" in r else "redo"
+    if kind == "sync":
+        return "redo"
+    return "supervisor"
+
+
+# --------------------------------------------------------------------------
 # Purchasability
 # --------------------------------------------------------------------------
 def _event(r: dict) -> dict:
@@ -353,10 +384,15 @@ def _event(r: dict) -> dict:
             "reasons": r.get("reasons", [])}
 
 
+def _evidence(reports: list[dict]) -> list[dict]:
+    """Calibrations and checks that measured something (redo-class failures did not)."""
+    return [r for r in reports if r.get("_meta", {}).get("kind") in ("calib", "check") and classify(r) != "redo"]
+
+
 def windows(reports: list[dict], now: _dt.datetime | None = None) -> list[dict]:
     """Split a headset's history into windows and grade each one (see module doc)."""
     now = now or utcnow()
-    ev = [_event(r) for r in reports if r.get("_meta", {}).get("kind") in ("calib", "check")]
+    ev = [_event(r) for r in _evidence(reports)]
     ev.sort(key=lambda e: (e["t"], KIND_ORDER[e["kind"]]))
     out = []
     active = None  # id of the calibration in force
@@ -388,17 +424,29 @@ def windows(reports: list[dict], now: _dt.datetime | None = None) -> list[dict]:
 
 
 def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetime | None = None) -> dict:
-    """One headline per headset, in the words an ops person acts on."""
+    """One headline per headset, in the words an ops person acts on.
+
+    ``fix`` says who acts: ok, redo (worker repeats the check), swap
+    (cameras moved: take it out of use), supervisor.
+    """
     now = now or utcnow()
     cal = [r for r in reports if r["_meta"].get("kind") == "calib"]
     good_cal = [r for r in cal if r.get("passed")]
-    ev = [r for r in reports if r["_meta"].get("kind") in ("calib", "check")]
+    attempts = [r for r in reports if r["_meta"].get("kind") in ("calib", "check")]
+    ev = _evidence(reports)
     last = ev[-1] if ev else None
+    # Redo-class attempts since the last real measurement.
+    redos = []
+    for r in reversed(attempts):
+        if classify(r) != "redo":
+            break
+        redos.append(r)
     warnings = []
     if good_cal and not good_cal[-1]["_meta"].get("measured_square_mm"):
         warnings.append("calibrated with the nominal square size; measure the printed board with calipers")
-    if last is not None:
-        pr = last.get("pairing") or {}
+    latest = attempts[-1] if attempts else None
+    if latest is not None:
+        pr = latest.get("pairing") or {}
         if pr.get("paired_by") == "frame index":
             warnings.append("last clip had no timestamp sidecars")
         if (pr.get("lr_skew_max_ms") or 0) > 1.0:
@@ -406,22 +454,64 @@ def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetim
 
     if not good_cal:
         if cal:
-            st = ("recalibrate", "Calibration failed", "Redo the full calibration: " + "; ".join(cal[-1].get("reasons", [])))
+            st = ("recalibrate", "Calibration failed", "supervisor",
+                  "Redo the full calibration: " + "; ".join(cal[-1].get("reasons", [])))
         else:
-            st = ("uncalibrated", "Not calibrated", "Run a full calibration before recording")
-    elif not last["passed"]:
-        what = "Check failed" if last["_meta"]["kind"] == "check" else "Calibration failed"
-        st = ("recalibrate", what, "Recalibrate this headset before recording")
+            st = ("uncalibrated", "Not calibrated", "supervisor", "Run a full calibration before recording")
+    elif last is not None and not last["passed"]:
+        if last["_meta"]["kind"] == "check":
+            st = ("recalibrate", "Cameras moved", "swap",
+                  "Take it out of use and recalibrate: " + "; ".join(last.get("reasons", [])))
+        else:
+            st = ("recalibrate", "Calibration failed", "supervisor", "Recalibrate this headset before recording")
+    elif redos:
+        n = len(redos)
+        st = ("redo", "Redo check", "supervisor" if n >= 2 else "redo",
+              f"The last {'check' if n == 1 else f'{n} checks'} could not see the board well enough; "
+              + ("get a supervisor to watch the next try" if n >= 2 else "do the 20 s board check again"))
     else:
         age_h = (now - parse_iso(last["_meta"]["recorded_utc"])).total_seconds() / 3600
         if age_h > check_due_hours:
-            st = ("due", "Check due", f"Last good check was {age_h:.0f} h ago; run the 20 s board check")
+            st = ("due", "Check due", "redo", f"Last good check was {age_h:.0f} h ago; run the 20 s board check")
         else:
-            st = ("ready", "Ready", "OK to record")
-    code, label, action = st
-    return {"code": code, "label": label, "action": action, "warnings": warnings,
-            "last_event_utc": last["_meta"]["recorded_utc"] if last else None,
+            st = ("ready", "Ready", "ok", "OK to record")
+    code, label, fix, action = st
+    return {"code": code, "label": label, "fix": fix, "action": action, "warnings": warnings,
+            "redo_attempts": len(redos),
+            "last_event_utc": latest["_meta"]["recorded_utc"] if latest else None,
             "calibration_id": good_cal[-1]["_meta"]["id"] if good_cal else None}
+
+
+def worker_state(status: dict, pending: list[dict], last_sync: dict | None, supervisor: str) -> dict:
+    """What a factory worker sees on the kiosk: one colour, one instruction.
+
+    ``pending`` are this headset's inbox sessions not yet processed;
+    ``last_sync`` is the latest sync report for its pair, if any.
+    Text is keyed by ``code`` so it can be translated on the screen.
+    """
+    sup = supervisor or "your supervisor"
+    busy = [s for s in pending if s["state"] in ("queued", "running", "new", "incomplete")]
+    errors = [s for s in pending if s["state"] == "error"]
+    if busy:
+        return {"code": "checking", "tone": "busy", "title": "Checking…",
+                "line": "Results in about a minute. Leave the headset in the dock."}
+    if status["code"] == "uncalibrated" or status["fix"] == "supervisor":
+        return {"code": "get_supervisor", "tone": "stop", "title": "Don't use",
+                "line": f"Take a spare headset. Give this one to {sup}."}
+    if status["fix"] == "swap":
+        return {"code": "swap", "tone": "stop", "title": "Don't use",
+                "line": f"The cameras moved. Take a spare headset and give this one to {sup}."}
+    if errors:
+        return {"code": "get_supervisor", "tone": "stop", "title": "Upload problem",
+                "line": f"Dock it again. If this stays, tell {sup}."}
+    if status["code"] == "redo":
+        return {"code": "redo", "tone": "redo", "title": "Do the board check again", "line": REDO_BOARD}
+    if last_sync is not None and not last_sync.get("passed"):
+        return {"code": "redo_sync", "tone": "redo", "title": "Do the sync again", "line": REDO_SYNC}
+    if status["code"] == "due":
+        return {"code": "due", "tone": "redo", "title": "Do the board check",
+                "line": "Hold the board in front of the headset for 20 seconds, then dock it."}
+    return {"code": "ready", "tone": "go", "title": "Ready", "line": "Go record."}
 
 
 def certificate(serial: str, reports: list[dict], now: _dt.datetime | None = None) -> dict:

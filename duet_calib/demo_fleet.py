@@ -4,7 +4,9 @@ Known answers, so you can see every state the dashboard has:
 
 - HB-0041: calibrated, passes three checks, then gets bumped 0.2 degrees on
   day 2. Day 2's end check fails, so that window is "affected".
-- HB-0042: calibrated, passes every check; day 2 is still "open".
+- HB-0042: calibrated, passes every check, but day 2's end check barely
+  shows the board. That is a "redo" (nothing was measured), so day 2 stays
+  "open" instead of turning "affected".
 - HB-0043: never calibrated; its check clip cannot be scored.
 - HB-0041 + HB-0042 are a pair: syncs at both day starts. Headset B's
   clock is 2.5 s ahead and runs 20 ppm fast.
@@ -86,10 +88,11 @@ def make_demo_fleet(inbox: str | Path, now: _dt.datetime | None = None, quick: b
         ("HB-0041_check_d2start", rig41, n_chk, 15, h(day2, 0.0), False),
         ("HB-0042_check_d2start", rig42, n_chk, 16, h(day2, 0.05), False),
         ("HB-0041_check_d2end", rig41.perturbed((0.2, 0, 0)), n_chk, 17, h(day2, 9.0), False),  # bumped
+        ("HB-0042_check_d2end", rig42, 3, 19, h(day2, 9.05), False),  # board barely in view: a redo, not a fail
         ("HB-0043_check_d2start", SynthRig(), n_chk, 18, h(day2, 0.1), False),
     ]
     if quick:
-        plan = [p for p in plan if "d1end" not in p[0] and "HB-0043" not in p[0]]
+        plan = [p for p in plan if "d1end" not in p[0] and "HB-0043" not in p[0] and p[0] != "HB-0042_check_d2end"]
     for name, rig, n, seed, wall, drop in plan:
         log(f"  rendering {name} ({n} board poses)")
         _stereo_clip(out, name, spec, rig, n, seed, wall, drop_right=drop)

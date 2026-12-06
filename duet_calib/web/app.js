@@ -17,12 +17,13 @@ const ICON = {
   alert: '<path d="M8 2.2l6.2 11H1.8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 6.5v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.6" r=".9" fill="currentColor"/>',
   dot: '<circle cx="8" cy="8" r="3.5" fill="currentColor"/>',
   spin: '<path d="M8 2a6 6 0 1 1-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><animateTransform attributeName="transform" type="rotate" from="0 8 8" to="360 8 8" dur="0.9s" repeatCount="indefinite"/></path>',
+  redo: '<path d="M12.3 6.2A5 5 0 1 0 12.8 9.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12.8 2.6v3.8H9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   up: '<path d="M8 12V4m-3.5 3.5L8 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
 };
 const icon = (name) => `<svg viewBox="0 0 16 16" aria-hidden="true">${ICON[name]}</svg>`;
 const pill = (tone, iconName, label, big) => `<span class="pill s-${tone}${big ? " big" : ""}">${icon(iconName)}${esc(label)}</span>`;
 
-const HEADSET_TONE = { ready: ["good", "check"], due: ["warning", "clock"], recalibrate: ["critical", "x"], uncalibrated: ["serious", "alert"] };
+const HEADSET_TONE = { ready: ["good", "check"], due: ["warning", "clock"], redo: ["warning", "redo"], recalibrate: ["critical", "x"], uncalibrated: ["serious", "alert"] };
 const WINDOW_TONE = {
   certified: ["good", "check", "Certified"], affected: ["critical", "x", "Affected"], unverified: ["warning", "alert", "Unverified"],
   open: ["neutral", "dot", "Open"], uncalibrated: ["serious", "alert", "Uncalibrated"],
@@ -107,13 +108,14 @@ function viewFleet() {
       <p class="small">To try it with synthetic data: <code>duetcal demo-fleet --inbox ${esc(STATE.inbox)}</code></p>
       <p><a href="#/setup">Setup and file naming</a></p></div>`;
   }
-  const order = { recalibrate: 0, uncalibrated: 1, due: 2, ready: 3 };
+  const order = { recalibrate: 0, uncalibrated: 1, redo: 2, due: 3, ready: 4 };
   const sorted = [...hs].sort((a, b) => order[a.status.code] - order[b.status.code] || a.serial.localeCompare(b.serial));
   return `
-  <div class="page-head"><div><h1>Fleet</h1><p>Can each headset record data a buyer will accept, right now?</p></div></div>
+  <div class="page-head"><div><h1>Fleet</h1><p>Can each headset record data a buyer will accept, right now?</p></div>
+    <a class="btn" href="/kiosk" target="_blank" rel="noopener">Open worker screen</a></div>
   <div class="strip">
     ${stat("Ready to record", count("ready"), "good", "check")}
-    ${stat("Check due", count("due"), "warning", "clock")}
+    ${stat("Check due or redo", count("due") + count("redo"), "warning", "clock")}
     ${stat("Recalibrate", count("recalibrate"), "critical", "x")}
     ${stat("Not calibrated", count("uncalibrated"), "serious", "alert")}
   </div>
@@ -280,7 +282,7 @@ function driftCard(checks) {
 function checksCard(serial, checks) {
   if (!checks.length) return "";
   const rows = [...checks].reverse().map((c) => `<tr>
-    <td>${c.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail")}</td>
+    <td>${c.passed ? pill("good", "check", "Pass") : c.fix === "redo" ? `<span data-tip="${esc("Board not seen well enough to measure. Not counted against the headset's hours.")}">${pill("neutral", "redo", "Retry")}</span>` : pill("critical", "x", "Fail")}</td>
     <td class="num">${esc(when(c._meta.recorded_utc))}</td><td class="mono small">${esc(c._meta.tag || "")}</td>
     <td class="num">${c.rotation_drift_deg !== undefined ? fmt(c.rotation_drift_deg, 3) + "°" : "–"}</td>
     <td class="num">${c.baseline_mm_now !== undefined ? (c.baseline_mm_now - c.baseline_mm_saved >= 0 ? "+" : "") + fmt(c.baseline_mm_now - c.baseline_mm_saved) + " mm" : "–"}</td>
@@ -379,6 +381,8 @@ function viewSetup() {
     <label>Use every Nth frame</label>${num("step", "1")}
     <label>Lens model</label><select name="model"><option value="rational"${s.model === "rational" ? " selected" : ""}>Rational (wide lenses, default)</option><option value="standard"${s.model === "standard" ? " selected" : ""}>Standard</option></select>
     <label>Board spec file</label><input type="text" name="board_json" value="${esc(s.board_json || "")}" placeholder="default 11 × 8 board">
+    <label>Supervisor name</label><input type="text" name="supervisor_name" maxlength="40" value="${esc(s.supervisor_name || "")}" placeholder="your supervisor">
+    <div class="hint">Workers see "give this headset to …" on the worker screen.</div>
     <label>Process uploads automatically</label><div><input type="checkbox" name="auto_process"${s.auto_process ? " checked" : ""}></div>
     <div></div><div><button class="btn primary" type="submit">Save</button></div>
   </div></form>
@@ -386,6 +390,10 @@ function viewSetup() {
     <div class="card"><h2>Print and display</h2>
       <div class="row"><a class="btn" href="/api/assets/board.pdf">Board PDF (A3)</a><a class="btn" href="/api/assets/sync.html">Phone sync page</a></div>
       <p class="small muted">Print at 100% / actual size and check the 100 mm line. Mount flat on matte foam board. Hold it 25 to 55 cm from the headset.</p></div>
+    <div class="card"><h2>Worker screen</h2>
+      <p class="small">A full-screen view for a tablet or TV at the dock: one colour and one instruction per headset, no numbers. It chimes when a headset needs attention (tap "Sound off" once to turn sound on).</p>
+      <div class="row"><a class="btn" href="/kiosk" target="_blank" rel="noopener">Open worker screen</a></div>
+      <p class="small muted">One screen per station: <code>/kiosk?serials=HB-0041,HB-0042&amp;station=Line%202</code></p></div>
     <div class="card"><h2>Field routine</h2><ol class="routine">
       <li><b>New headset, after a drop, or after a failed check:</b> full calibration, six board poses (2 min).</li>
       <li><b>Every shift start and end:</b> both workers look at the sync page for 10 s, then hold the board in front of each headset for 20 s.</li>
@@ -406,7 +414,7 @@ document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
   const body = {};
-  for (const k of ["measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours", "step", "model", "board_json"]) body[k] = f.get(k);
+  for (const k of ["measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours", "step", "model", "board_json", "supervisor_name"]) body[k] = f.get(k);
   body.auto_process = f.get("auto_process") === "on";
   try {
     await api("/api/settings", { method: "POST", body: JSON.stringify(body) });

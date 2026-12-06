@@ -6,7 +6,8 @@ import urllib.request
 
 import pytest
 
-from duet_calib.fleet import certificate, headset_status, pair_drift, scan_inbox, windows
+from duet_calib.fleet import (certificate, classify, headset_status, pair_drift, scan_inbox, windows,
+                              worker_state)
 
 T0 = dt.datetime(2026, 12, 1, 8, tzinfo=dt.timezone.utc)
 
@@ -37,7 +38,7 @@ def test_passing_checks_certify_the_hours_between():
 
 
 def test_failed_end_check_marks_the_whole_window_affected():
-    ws = windows([calib(0), check(1), check(9, passed=False)], NOW)
+    ws = windows([calib(0), check(1), measured_fail(9)], NOW)
     assert [w["status"] for w in ws] == ["certified", "affected", "affected"]
     assert "rotated" in ws[1]["reason"]
     assert ws[2]["calibration_id"] is None  # nothing valid to hand a buyer after a failed check
@@ -56,13 +57,67 @@ def test_no_calibration_means_uncalibrated():
     assert statuses([check(1, cal=None)]) == ["uncalibrated"]
 
 
+def blind_check(h):
+    """A check where the board was barely seen: nothing was measured."""
+    return {"passed": False, "reasons": ["board seen clearly in only 2 frames; need 5"],
+            "_meta": {"kind": "check", "id": f"blind{h}", "recorded_utc": at(h), "calibration_id": "cal0"}}
+
+
+def measured_fail(h):
+    r = check(h, passed=False)
+    r["rotation_drift_deg"] = 0.2
+    return r
+
+
+def test_classify_separates_bad_capture_from_moved_cameras():
+    assert classify(check(1)) == "ok"
+    assert classify(blind_check(1)) == "redo"
+    assert classify(measured_fail(1)) == "swap"
+    assert classify(calib(0, passed=False)) == "supervisor"
+
+
+def test_bad_capture_does_not_cost_the_hours():
+    # The blind check measured nothing, so the window stays open (not affected).
+    assert statuses([calib(0), check(1), blind_check(9)]) == ["certified", "open"]
+    # And a good retry right after closes it as certified.
+    assert statuses([calib(0), check(1), blind_check(9), check(9.2)]) == ["certified", "certified", "open"]
+    # A real measured failure still marks the window affected.
+    assert statuses([calib(0), check(1), measured_fail(9)])[1] == "affected"
+
+
+def test_redo_escalates_to_supervisor_after_two_tries():
+    one = headset_status([calib(0), check(1), blind_check(39)], 14, NOW)
+    assert (one["code"], one["fix"]) == ("redo", "redo")
+    two = headset_status([calib(0), check(1), blind_check(38), blind_check(39)], 14, NOW)
+    assert (two["code"], two["fix"]) == ("redo", "supervisor")
+    moved = headset_status([calib(0), check(1), measured_fail(39)], 14, NOW)
+    assert (moved["code"], moved["fix"]) == ("recalibrate", "swap")
+
+
+def test_worker_screen_says_one_thing():
+    st = lambda reps: headset_status(reps, 14, NOW)
+    assert worker_state(st([calib(0), check(39)]), [], None, "Sam")["code"] == "ready"
+    assert worker_state(st([calib(0), check(1), blind_check(39)]), [], None, "Sam")["code"] == "redo"
+    w = worker_state(st([calib(0), check(1), measured_fail(39)]), [], None, "Sam")
+    assert w["code"] == "swap" and "Sam" in w["line"] and w["tone"] == "stop"
+    assert worker_state(st([]), [], None, "")["code"] == "get_supervisor"
+    busy = worker_state(st([calib(0), check(39)]), [{"state": "running"}], None, "Sam")
+    assert busy["code"] == "checking"
+    failed_sync = {"passed": False, "_meta": {"recorded_utc": at(39)}}
+    assert worker_state(st([calib(0), check(39)]), [], failed_sync, "Sam")["code"] == "redo_sync"
+    # Worker text never shows engine numbers or jargon.
+    for reps in ([calib(0), check(1), measured_fail(39)], [calib(0), check(1), blind_check(39)]):
+        line = worker_state(st(reps), [], None, "Sam")["line"]
+        assert "deg" not in line and "px" not in line
+
+
 def test_headset_status_headlines():
     due = 14
     assert headset_status([], due, NOW)["code"] == "uncalibrated"
     assert headset_status([calib(0, passed=False)], due, NOW)["code"] == "recalibrate"
     assert headset_status([calib(0), check(39)], due, NOW)["code"] == "ready"
     assert headset_status([calib(0), check(20)], due, NOW)["code"] == "due"
-    assert headset_status([calib(0), check(39, passed=False)], due, NOW)["code"] == "recalibrate"
+    assert headset_status([calib(0), measured_fail(39)], due, NOW)["code"] == "recalibrate"
     # Nominal square size is a warning a buyer would care about.
     c = calib(0)
     c["_meta"]["measured_square_mm"] = None
@@ -123,5 +178,8 @@ def test_dashboard_end_to_end(tmp_path):
         pair = state["pairs"][0]
         assert pair["drift"][0]["drift_ppm"] == pytest.approx(20.0, abs=2.0)
         assert "<title>" in urllib.request.urlopen(base + "/").read().decode()
+        assert "Screen not connected" in urllib.request.urlopen(base + "/kiosk").read().decode()
+        assert hs["HB-0041"]["worker"]["code"] == "swap"
+        assert hs["HB-0042"]["worker"]["tone"] in ("go", "redo")
     finally:
         httpd.shutdown()

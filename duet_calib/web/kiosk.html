@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Headsets</title>
+<style>
+  :root {
+    --bg: #101214; --ink: #f4f4f2; --ink-2: #a9adb3;
+    --go: #0b7d1f; --go-ink: #ffffff;
+    --redo: #fbb315; --redo-ink: #1c1400;
+    --stop: #c62828; --stop-ink: #ffffff;
+    --busy: #2a5db0; --busy-ink: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font: 18px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; color: var(--ink-2); font-size: 18px; }
+  header b { color: var(--ink); font-weight: 650; }
+  #sound { background: none; border: 1px solid #3a3f45; color: var(--ink-2); font: inherit; font-size: 15px; padding: 6px 14px; border-radius: 999px; cursor: pointer; }
+  #sound.on { color: var(--ink); border-color: var(--ink-2); }
+  main { display: grid; gap: 18px; padding: 0 24px 24px; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); }
+  .tile { border-radius: 22px; padding: 26px 28px 30px; min-height: 300px; display: flex; flex-direction: column; gap: 10px; }
+  .tile.go { background: var(--go); color: var(--go-ink); }
+  .tile.redo { background: var(--redo); color: var(--redo-ink); }
+  .tile.stop { background: var(--stop); color: var(--stop-ink); }
+  .tile.busy { background: var(--busy); color: var(--busy-ink); }
+  .serial { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 46px; font-weight: 750; letter-spacing: .02em; }
+  .row { display: flex; align-items: center; gap: 18px; margin-top: 6px; }
+  .row svg { width: 76px; height: 76px; flex: none; }
+  .title { font-size: 44px; font-weight: 750; line-height: 1.05; }
+  .line { font-size: 23px; font-weight: 500; max-width: 34ch; }
+  .tile.stop .title, .tile.redo .title { animation: pulse 1.6s ease-in-out 3; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  .empty { grid-column: 1 / -1; text-align: center; padding: 18vh 20px; color: var(--ink-2); font-size: 26px; }
+  #offline { position: fixed; inset: 0; background: rgba(16,18,20,.94); display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 12px; text-align: center; font-size: 34px; font-weight: 700; }
+  #offline[hidden] { display: none; }
+  #offline small { font-size: 22px; font-weight: 500; color: var(--ink-2); }
+  @media (max-width: 500px) { main { grid-template-columns: 1fr; } .title { font-size: 36px; } }
+</style>
+</head>
+<body>
+<header><span><b id="station">Headsets</b> · <span id="clock"></span></span><button id="sound" type="button">Sound off</button></header>
+<main id="tiles"><div class="empty">Waiting for the dock…</div></main>
+<div id="offline" hidden>Screen not connected<small>Tell your supervisor. Do not start recording.</small></div>
+<script>
+"use strict";
+// One colour, one instruction per headset. Text comes from the server (keyed
+// by `code`, so a translation table can be dropped in here later).
+const ICONS = {
+  go: '<circle cx="38" cy="38" r="34" fill="none" stroke="currentColor" stroke-width="6"/><path d="M22 39l11 11 21-24" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>',
+  redo: '<path d="M58 30A22 22 0 1 0 60 44" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round"/><path d="M60 14v18H42" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>',
+  stop: '<path d="M25 4h26l21 21v26L51 72H25L4 51V25z" fill="none" stroke="currentColor" stroke-width="6" stroke-linejoin="round"/><path d="M26 26l24 24M50 26L26 50" stroke="currentColor" stroke-width="7" stroke-linecap="round"/>',
+  busy: '<circle cx="38" cy="38" r="30" fill="none" stroke="currentColor" stroke-opacity=".3" stroke-width="7"/><path d="M38 8a30 30 0 0 1 30 30" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round"><animateTransform attributeName="transform" type="rotate" from="0 38 38" to="360 38 38" dur="1.1s" repeatCount="indefinite"/></path>',
+};
+const ORDER = { stop: 0, redo: 1, busy: 2, go: 3 };
+const only = (new URLSearchParams(location.search).get("serials") || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let last = {}, lastOk = Date.now(), audio = null;
+
+if (only.length) document.getElementById("station").textContent = "Dock: " + only.join(", ");
+const station = new URLSearchParams(location.search).get("station");
+if (station) document.getElementById("station").textContent = station;
+
+document.getElementById("sound").onclick = (e) => {
+  audio = audio ? null : new (window.AudioContext || window.webkitAudioContext)();
+  e.target.textContent = audio ? "Sound on" : "Sound off";
+  e.target.classList.toggle("on", !!audio);
+};
+function chime(tone) {
+  if (!audio) return;
+  // Two falling notes for "stop", one for "redo", a rising pair for "ready".
+  const notes = tone === "stop" ? [660, 440] : tone === "redo" ? [520] : [520, 780];
+  notes.forEach((f, i) => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = f; o.connect(g); g.connect(audio.destination);
+    const t = audio.currentTime + i * 0.22;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.3, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    o.start(t); o.stop(t + 0.22);
+  });
+}
+
+async function tick() {
+  document.getElementById("clock").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (!r.ok) throw new Error();
+    const st = await r.json();
+    lastOk = Date.now();
+    document.getElementById("offline").hidden = true;
+    let hs = st.headsets.filter((h) => !only.length || only.includes(h.serial));
+    hs.sort((a, b) => ORDER[a.worker.tone] - ORDER[b.worker.tone] || a.serial.localeCompare(b.serial));
+    const html = hs.length ? hs.map((h) => {
+      const w = h.worker;
+      return `<section class="tile ${w.tone}" data-code="${esc(w.code)}"><div class="serial">${esc(h.serial)}</div>
+        <div class="row"><svg viewBox="0 0 76 76" aria-hidden="true">${ICONS[w.tone]}</svg><div class="title">${esc(w.title)}</div></div>
+        <div class="line">${esc(w.line)}</div></section>`;
+    }).join("") : `<div class="empty">No headsets yet. Dock a headset to start.</div>`;
+    const el = document.getElementById("tiles");
+    if (el._html !== html) { el.innerHTML = html; el._html = html; }
+    for (const h of hs) {
+      const prev = last[h.serial];
+      if (prev && prev !== h.worker.tone && h.worker.tone !== "busy") chime(h.worker.tone);
+      last[h.serial] = h.worker.tone;
+    }
+  } catch (e) {
+    if (Date.now() - lastOk > 10000) document.getElementById("offline").hidden = false;
+  }
+}
+tick();
+setInterval(tick, 2000);
+</script>
+</body>
+</html>

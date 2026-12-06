@@ -26,6 +26,18 @@ Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, 
 | Pairs | Clock offset and drift between the two headsets of a pair |
 | Setup | Measured square size, expected baseline, board PDF, phone sync page, file naming |
 
+**Worker screen.** Open `/kiosk` full screen on a tablet or TV at the dock: one colour and one instruction per headset, with no numbers or jargon. Use `/kiosk?serials=HB-0041,HB-0042&station=Line%202` for one screen per station. Tap *Sound off* once to turn on chimes.
+
+| Worker sees | When |
+|---|---|
+| Green, **Ready**: go record | last check passed and is recent |
+| Blue, **Checking…** | an upload is being processed |
+| Amber, **Do the board check again** | the cameras barely saw the board, so nothing was measured |
+| Amber, **Do the sync again** / **Do the board check** | sync failed, or a check is due |
+| Red, **Don't use**: take a spare, give this one to *supervisor* | the cameras moved, calibration failed, two retries failed, or the headset was never calibrated |
+
+Failures are split by who fixes them. A check that never saw the board is a **retry**: the worker redoes it, and it does not mark any hours as affected, because it measured nothing. A check that measured movement means **swap**: the headset leaves the floor for recalibration. After two retries in a row, the screen tells the worker to get the supervisor. Set the supervisor's name in Setup.
+
 **Upload names.** `<SERIAL>_<calib|check|sync>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores. Two headsets whose sync clips share a tag are treated as a pair.
 
 **Purchasability.** Every passing check or calibration is a point where the headset is known to be good. The time between two consecutive points is a window:
@@ -46,7 +58,7 @@ Code: `fleet.py` (inbox parsing, store, window rules, no OpenCV), `jobs.py` (run
 
 ```bash
 pip install -e .          # gives you the `duetcal` command
-python -m pytest -q       # 21 tests (engine ground truth + dashboard), about 1 min
+python -m pytest -q       # 25 tests (engine ground truth + dashboard), about 1 min
 ```
 
 ## Field routine
