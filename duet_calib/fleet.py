@@ -34,14 +34,18 @@ known to be good. The span between two consecutive points is a *window*:
 """
 from __future__ import annotations
 
+import collections
 import datetime as _dt
 import hashlib
+import itertools
 import json
 import os
 import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .sidecar import sidecar_anchor
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi"}
 NAME_RE = re.compile(
@@ -86,28 +90,17 @@ def write_json(path: Path, data) -> None:
 # Sidecar timing
 # --------------------------------------------------------------------------
 def read_sidecar_anchor(ts_path: Path) -> tuple[int, int] | None:
-    """(wall_clock_at_start_ns, first t_host_ns) from a headset sidecar, if present."""
-    wall = first = None
-    try:
-        with open(ts_path) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith("#"):
-                    m = re.search(r"wall_clock_at_start_ns\s*=\s*(\d+)", line)
-                    if m:
-                        wall = int(m.group(1))
-                    continue
-                parts = line.split(",")
-                if len(parts) >= 2 and parts[0].strip().isdigit():
-                    first = int(float(parts[-1]))
-                    break
-    except OSError:
-        return None
-    if wall is None or first is None:
-        return None
-    return wall, first
+    """(wall_clock_at_start_ns, first host timestamp in ns) from a headset sidecar, if present.
+
+    Parsed by the same code that loads frame timestamps, so units always agree."""
+    return sidecar_anchor(ts_path)
+
+
+def boot_offset_s(anchor: tuple[int, int] | None) -> float | None:
+    """host clock minus wall clock, in seconds. Constant within one boot of a
+    headset and jumps when it restarts, so it names the clock domain a sync
+    offset is valid in."""
+    return None if anchor is None else (anchor[1] - anchor[0]) / 1e9
 
 
 # --------------------------------------------------------------------------
@@ -136,10 +129,57 @@ def _sidecar_for(video: Path) -> Path | None:
     return p if p.exists() else None
 
 
-def scan_inbox(inbox: Path) -> list[Session]:
-    """Group the inbox files into sessions. Unrecognised files are ignored."""
+def _anchor_time(files: dict[str, Path]) -> _dt.datetime | None:
+    for cam in ("L", "SBS", "R"):
+        a = read_sidecar_anchor(files[cam + "_ts"]) if cam + "_ts" in files else None
+        if a:
+            return _dt.datetime.fromtimestamp(a[0] / 1e9, _dt.timezone.utc)
+    return None
+
+
+def _clip_time(files: dict[str, Path]) -> float:
+    t = _anchor_time(files)
+    return t.timestamp() if t else min(p.stat().st_mtime for p in files.values())
+
+
+def _split_pairs(by_serial: dict[str, dict[str, Path]], known: set[frozenset]) -> list[list[str]]:
+    """Split the headsets that share one sync tag into pairs.
+
+    A pair is known from the store (it has synced before) or the ``pairs``
+    setting; if exactly two headsets are left over they are a pair; else
+    clips recorded in clearly separate bursts are paired in order. Anything
+    still unclear is returned as one group, which the caller reports."""
+    serials = sorted(by_serial)
+    if len(serials) <= 2:
+        return [serials]
+    cands = [(a, b) for a, b in itertools.combinations(serials, 2) if frozenset((a, b)) in known]
+    uses = collections.Counter(s for c in cands for s in c)
+    out = [list(c) for c in cands if uses[c[0]] == 1 and uses[c[1]] == 1]
+    rest = [s for s in serials if not any(s in g for g in out)]
+    if len(rest) == 2 and out:
+        out.append(rest)
+    elif len(rest) > 2 and len(rest) % 2 == 0:
+        rest.sort(key=lambda s: _clip_time(by_serial[s]))
+        t = [_clip_time(by_serial[s]) for s in rest]
+        within = max(t[i + 1] - t[i] for i in range(0, len(t), 2))
+        cross = min(t[i + 1] - t[i] for i in range(1, len(t) - 1, 2))
+        if cross > 3 * within:
+            out += [sorted(rest[i:i + 2]) for i in range(0, len(rest), 2)]
+        else:
+            out.append(sorted(rest))
+    elif rest:
+        out.append(rest)
+    return sorted(out)
+
+
+def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
+    """Group the inbox files into sessions. Unrecognised files are ignored.
+
+    ``known_pairs`` (iterable of serial pairs) is how two pairs can share one
+    sync tag; see ``_split_pairs``."""
     if not inbox.exists():
         return []
+    known = {frozenset(s.upper() for s in p) for p in known_pairs}
     groups: dict[tuple, dict[str, dict[str, Path]]] = {}
     for p in sorted(inbox.iterdir()):
         if not p.is_file() or p.suffix.lower() not in VIDEO_EXT or p.name.startswith("."):
@@ -156,15 +196,27 @@ def scan_inbox(inbox: Path) -> list[Session]:
         if ts:
             files[cam + "_ts"] = ts
 
-    sessions = []
+    units = []  # (kind, tag, files by serial): one session each
     for gkey, by_serial in groups.items():
-        kind, tag = gkey[0], gkey[1]
+        if gkey[0] == "sync":
+            units += [(gkey[0], gkey[1], {s: by_serial[s] for s in g}) for g in _split_pairs(by_serial, known)]
+        else:
+            units.append((gkey[0], gkey[1], by_serial))
+
+    sessions = []
+    for kind, tag, by_serial in units:
         serials = sorted(by_serial)
         problems, warnings = [], []
         if kind == "sync":
             key = f"sync:{tag}:{'+'.join(serials)}"
-            if len(serials) != 2:
-                problems.append(f"sync tag '{tag or '(none)'}' has {len(serials)} headset(s); a pair needs exactly 2")
+            t = tag or "(none)"
+            if len(serials) == 1:
+                problems.append(f"sync tag '{t}': only {serials[0]} has uploaded; waiting for its partner's clip")
+            elif len(serials) > 2:
+                problems.append(
+                    f"sync tag '{t}' is used by {len(serials)} headsets ({', '.join(serials)}) and the pairs cannot be "
+                    f"told apart. Rename each pair's sync clips to their own tag (for example '{tag}-1' and '{tag}-2'), "
+                    f"or list the pairs in the 'pairs' setting")
             for s in serials:
                 f = by_serial[s]
                 if "L" not in f and "SBS" not in f:
@@ -186,13 +238,9 @@ def scan_inbox(inbox: Path) -> list[Session]:
         # When was this recorded? Prefer the sidecar wall-clock anchor.
         recorded, source = None, "file time"
         for s in serials:
-            for cam in ("L", "SBS", "R"):
-                ts = by_serial[s].get(cam + "_ts")
-                a = read_sidecar_anchor(ts) if ts else None
-                if a:
-                    recorded, source = _dt.datetime.fromtimestamp(a[0] / 1e9, _dt.timezone.utc), "sidecar"
-                    break
+            recorded = _anchor_time(by_serial[s])
             if recorded:
+                source = "sidecar"
                 break
         all_paths = [p for f in by_serial.values() for p in f.values()]
         if recorded is None:
@@ -225,6 +273,7 @@ DEFAULT_SETTINGS = {
     "step": 3,                        # use every Nth frame
     "check_due_hours": 14.0,          # a check older than this means "check due"
     "auto_process": True,
+    "pairs": [],                      # [["HB-0041", "HB-0042"], ...]: tells apart pairs that share a sync tag
     "supervisor_name": "",            # shown to workers: "give this one to <name>"
 }
 
@@ -540,17 +589,50 @@ def certificate(serial: str, reports: list[dict], now: _dt.datetime | None = Non
     }
 
 
+def known_pairs(store: Store) -> set[tuple[str, str]]:
+    """Headset pairs the dashboard already knows: those with a sync on file
+    plus the ``pairs`` setting. Used to split sync clips that share a tag."""
+    out = set()
+    d = store.root / "pairs"
+    if d.exists():
+        out |= {tuple(p.name.split("__")) for p in d.iterdir() if p.is_dir() and p.name.count("__") == 1}
+    for p in store.settings().get("pairs") or []:
+        if isinstance(p, (list, tuple)) and len(p) == 2:
+            out.add((str(p[0]), str(p[1])))
+    return out
+
+
+def _same_boot(s0: dict, s1: dict, dt: float) -> bool:
+    """True only if both headsets of the pair kept the same boot-relative host
+    clock between the two syncs (see ``boot_offset_s``). The host-minus-wall
+    value may wander a little as the two clocks drift, so allow 5 s plus 100 ppm."""
+    for serial in (s0.get("a"), s0.get("b")):
+        v0 = (s0["_meta"].get("host_minus_wall_s") or {}).get(serial)
+        v1 = (s1["_meta"].get("host_minus_wall_s") or {}).get(serial)
+        if v0 is None or v1 is None or abs(v1 - v0) > 5.0 + 1e-4 * dt:
+            return False
+    return True
+
+
 def pair_drift(syncs: list[dict]) -> list[dict]:
-    """Clock drift between consecutive passing syncs of one pair."""
+    """Clock drift between consecutive passing syncs of one pair.
+
+    Offsets are between boot-relative host clocks, so two syncs are only
+    comparable if neither headset restarted in between; otherwise the row has
+    ``drift_ppm`` None and says why."""
     ok = [s for s in syncs if s.get("passed")]
     out = []
     for s0, s1 in zip(ok, ok[1:]):
         dt = (parse_iso(s1["_meta"]["recorded_utc"]) - parse_iso(s0["_meta"]["recorded_utc"])).total_seconds()
         if dt <= 0:
             continue
-        ppm = (s1["offset_ms"] - s0["offset_ms"]) / dt * 1000.0
-        out.append({"from": s0["_meta"]["id"], "to": s1["_meta"]["id"], "hours": round(dt / 3600, 2),
-                    "drift_ppm": ppm,
-                    "offset_ms_at_start": s0["offset_ms"],
-                    "how_to_use": "offset_ms(t) = offset_ms_at_start + drift_ppm/1000 * (t - start), t in seconds"})
+        row = {"from": s0["_meta"]["id"], "to": s1["_meta"]["id"], "hours": round(dt / 3600, 2)}
+        if _same_boot(s0, s1, dt):
+            out.append({**row, "drift_ppm": (s1["offset_ms"] - s0["offset_ms"]) / dt * 1000.0, "reason": None,
+                        "offset_ms_at_start": s0["offset_ms"],
+                        "how_to_use": "offset_ms(t) = offset_ms_at_start + drift_ppm/1000 * (t - start), t in seconds"})
+        else:
+            out.append({**row, "drift_ppm": None,
+                        "reason": "a headset restarted between these syncs (or a report has no boot information), "
+                                  "so their offsets are not comparable"})
     return out
