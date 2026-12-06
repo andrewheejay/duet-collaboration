@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import threading
+import urllib.error
 import urllib.request
 
 import pytest
@@ -181,5 +182,134 @@ def test_dashboard_end_to_end(tmp_path):
         assert "Screen not connected" in urllib.request.urlopen(base + "/kiosk").read().decode()
         assert hs["HB-0041"]["worker"]["code"] == "swap"
         assert hs["HB-0042"]["worker"]["tone"] in ("go", "redo")
+    finally:
+        httpd.shutdown()
+
+
+# --- robustness: precedence, settings schema, stray files, one definition of pending -------------
+def _serve(tmp_path):
+    from http.server import ThreadingHTTPServer
+
+    from duet_calib.server import App, make_handler
+    app = App(tmp_path)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return app, httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def _post(base, path, body):
+    req = urllib.request.Request(base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        r = urllib.request.urlopen(req)
+        return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+
+def test_measured_stop_outranks_busy_and_stalled_uploads_are_not_a_spinner():
+    st = headset_status([calib(0), check(1), measured_fail(39)], 14, NOW)
+    for state in ("queued", "running", "new", "incomplete", "stalled", "error"):
+        assert worker_state(st, [{"state": state}], None, "Sam")["code"] == "swap", state
+    ok = headset_status([calib(0), check(39)], 14, NOW)
+    assert worker_state(ok, [{"state": "incomplete"}], None, "Sam")["code"] == "checking"   # fresh upload
+    stalled = worker_state(ok, [{"state": "stalled"}], None, "Sam")
+    assert stalled["tone"] == "stop" and stalled["title"] == "Upload problem"
+
+
+def test_stale_incomplete_session_is_stalled_not_pending_forever(tmp_path):
+    import os
+
+    from duet_calib.server import App
+    app = App(tmp_path)
+    clip = tmp_path / "HB-1_check_L.mp4"
+    clip.write_bytes(b"x")
+    sess = lambda rec: {"serials": ["HB-1"], "state": "incomplete", "recorded_utc": rec,
+                        "files": {"HB-1": {"L": str(clip)}}}
+    settings = app.store.settings()
+    assert app.pending_for("HB-1", [sess(at(0))], "", settings)[0]["state"] == "incomplete"
+    assert app.pending_for("HB-1", [sess(at(0))], at(5), settings)[0]["state"] == "stalled"   # older than last report
+    os.utime(clip, (0, 0))                                     # untouched for decades
+    assert app.pending_for("HB-1", [sess(at(0))], "", settings)[0]["state"] == "stalled"
+
+
+def test_settings_schema_rejects_bad_values_and_server_keeps_serving(tmp_path):
+    app, httpd, base = _serve(tmp_path)
+    try:
+        for body in ({"check_due_hours": None}, {"check_due_hours": ""}, {"step": None}, {"step": 0},
+                     {"check_due_hours": "abc"}, {"check_due_hours": 1e999}, {"model": "x"},
+                     {"auto_process": "yes"}, {"nonsense": 1}):
+            code, out = _post(base, "/api/settings", body)
+            assert code == 400 and out["error"], body
+        assert _post(base, "/api/settings", {"check_due_hours": "8", "measured_square_mm": ""})[0] == 200
+        assert app.store.settings()["check_due_hours"] == 8.0 and app.store.settings()["measured_square_mm"] is None
+        assert json.load(urllib.request.urlopen(base + "/api/state"))["settings"]["check_due_hours"] == 8.0
+    finally:
+        httpd.shutdown()
+
+
+def test_corrupt_settings_file_falls_back_to_defaults_and_still_serves(tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps({"check_due_hours": None, "step": "x", "supervisor_name": "Sam"}))
+    app, httpd, base = _serve(tmp_path)
+    try:
+        s = json.load(urllib.request.urlopen(base + "/api/state"))["settings"]
+        assert s["check_due_hours"] == 14.0 and s["step"] == 3 and s["supervisor_name"] == "Sam"
+        (tmp_path / "settings.json").write_text("{not json")
+        assert app.store.settings()["step"] == 3
+        assert urllib.request.urlopen(base + "/api/state").status == 200
+    finally:
+        httpd.shutdown()
+
+
+def test_unexpected_exception_is_a_500_json_not_a_dropped_connection(tmp_path):
+    app, httpd, base = _serve(tmp_path)
+    app.state = lambda: 1 / 0
+    try:
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(base + "/api/state")
+        assert e.value.code == 500 and "ZeroDivisionError" in json.load(e.value)["error"]
+    finally:
+        httpd.shutdown()
+
+
+def test_stray_files_in_store_folders_are_skipped(tmp_path):
+    app, httpd, base = _serve(tmp_path)
+    try:
+        store = app.store
+        pd = store.pair_dir("HB-1", "HB-2")
+        pd.mkdir(parents=True)
+        store.save_report(pd, "s1", {"_meta": {"kind": "sync", "recorded_utc": at(1)}, "passed": True})
+        (pd / "broken.json").write_text("{nope")
+        hd = store.headset_dir("HB-1")
+        hd.mkdir(parents=True)
+        store.save_report(hd, "c1", calib(0))
+        (hd / "junk.json").write_text("[]")
+        (tmp_path / "pairs" / ".DS_Store").write_text("x")
+        (tmp_path / "pairs" / "not_a_pair").mkdir()
+        (tmp_path / "headsets" / ".DS_Store").write_text("x")
+        (tmp_path / "headsets" / "bad name").mkdir()
+        assert store.serials() == ["HB-1"]
+        assert [r["_meta"]["id"] for r in store.reports("HB-1")] == ["c1"]
+        assert [(p["a"], p["b"], len(p["syncs"])) for p in store.pairs()] == [("HB-1", "HB-2", 1)]
+        state = json.load(urllib.request.urlopen(base + "/api/state"))
+        assert [h["serial"] for h in state["headsets"]] == ["HB-1"]
+    finally:
+        httpd.shutdown()
+
+
+def test_detail_page_and_kiosk_agree_on_pending(tmp_path):
+    app, httpd, base = _serve(tmp_path)
+    try:
+        hd = app.store.headset_dir("HB-1")
+        hd.mkdir(parents=True)
+        app.store.save_report(hd, "c1", calib(5))
+        old_err = {"key": "k1", "kind": "check", "serials": ["HB-1"], "state": "error", "recorded_utc": at(1), "files": {}}
+        new = {"key": "k2", "kind": "check", "serials": ["HB-1"], "state": "new", "recorded_utc": at(6), "files": {}}
+        app.proc.snapshot = lambda: [old_err, new]
+        for auto in (True, False):
+            app.store.update_settings({"auto_process": auto})
+            detail = json.load(urllib.request.urlopen(base + "/api/headsets/HB-1"))
+            summary = app.headset_summary("HB-1")
+            assert [s["key"] for s in detail["pending"]] == (["k2"] if auto else [])
+            assert (summary["worker"]["code"] == "checking") == bool(detail["pending"])
     finally:
         httpd.shutdown()

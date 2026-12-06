@@ -37,6 +37,8 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import logging
+import math
 import os
 import re
 import threading
@@ -212,6 +214,8 @@ def scan_inbox(inbox: Path) -> list[Session]:
     sessions.sort(key=lambda s: (s.recorded_utc, KIND_ORDER[s.kind], s.key))
     return sessions
 
+log = logging.getLogger(__name__)
+
 
 # --------------------------------------------------------------------------
 # Store
@@ -227,6 +231,57 @@ DEFAULT_SETTINGS = {
     "auto_process": True,
     "supervisor_name": "",            # shown to workers: "give this one to <name>"
 }
+
+
+# key -> (type, low, high, nullable). One place that says what a setting may be;
+# check_setting applies it on every write and every read.
+SETTINGS_SCHEMA = {
+    "board_json": ("path", None, None, True),
+    "measured_square_mm": ("float", 1, 200, True),
+    "expected_baseline_mm": ("float", 1, 1000, False),
+    "baseline_tol_mm": ("float", 0.01, 100, False),
+    "model": ("enum", ("rational", "standard"), None, False),
+    "step": ("int", 1, 1000, False),
+    "check_due_hours": ("float", 0.1, 24 * 365, False),
+    "auto_process": ("bool", None, None, False),
+    "supervisor_name": ("text", None, 40, False),
+}
+assert SETTINGS_SCHEMA.keys() == DEFAULT_SETTINGS.keys()
+
+
+def check_setting(key: str, value):
+    """Validate and normalise one setting; raise ValueError with a message fit for the UI."""
+    if key not in SETTINGS_SCHEMA:
+        raise ValueError(f"unknown setting {key}")
+    kind, lo, hi, nullable = SETTINGS_SCHEMA[key]
+    label = key.replace("_", " ")
+    if value is None or (isinstance(value, str) and value.strip() == "" and kind in ("float", "int", "path")):
+        if nullable:
+            return None
+        raise ValueError(f"{label} is required")
+    if kind in ("float", "int"):
+        if isinstance(value, bool):
+            raise ValueError(f"{label} must be a number")
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} must be a number") from None
+        if not math.isfinite(v) or (kind == "int" and v != int(v)):
+            raise ValueError(f"{label} must be {'a whole number' if kind == 'int' else 'a finite number'}")
+        if not lo <= v <= hi:
+            raise ValueError(f"{label} must be between {lo} and {hi}")
+        return int(v) if kind == "int" else v
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{label} must be true or false")
+        return value
+    if kind == "enum":
+        if value not in lo:
+            raise ValueError(f"{label} must be one of {', '.join(lo)}")
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text")
+    return value.strip()[:hi] if kind == "text" else value
 
 
 class Store:
@@ -246,19 +301,32 @@ class Store:
 
     # settings ---------------------------------------------------------
     def settings(self) -> dict:
+        """Defaults overlaid with settings.json. Every value goes through the
+        same schema as a write, so a hand-edited or old file can never hand a
+        consumer a value of the wrong type: a bad entry falls back to its default."""
         p = self.root / "settings.json"
         s = dict(DEFAULT_SETTINGS)
-        if p.exists():
-            s.update(json.loads(p.read_text()))
+        try:
+            raw = json.loads(p.read_text()) if p.exists() else {}
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, ValueError) as e:
+            log.warning("ignoring unreadable %s: %s", p, e)
+            return s
+        for k, v in raw.items():
+            if k not in DEFAULT_SETTINGS:
+                continue
+            try:
+                s[k] = check_setting(k, v)
+            except ValueError as e:
+                log.warning("settings.json: %s; using the default %r", e, DEFAULT_SETTINGS[k])
         return s
 
     def update_settings(self, changes: dict) -> dict:
         with self.lock:
+            clean = {k: check_setting(k, v) for k, v in changes.items()}   # all or nothing
             s = self.settings()
-            for k, v in changes.items():
-                if k not in DEFAULT_SETTINGS:
-                    raise ValueError(f"unknown setting {k}")
-                s[k] = v
+            s.update(clean)
             write_json(self.root / "settings.json", s)
             return s
 
@@ -290,19 +358,33 @@ class Store:
             write_json(p, data)
             return p
 
+    def _json_files(self, d: Path) -> list[dict]:
+        """Every readable report in a folder. Stray or corrupt files are skipped
+        with a warning, never allowed to fail the whole response."""
+        out = []
+        for p in sorted(d.glob("*.json")):
+            try:
+                r = json.loads(p.read_text())
+                if not isinstance(r, dict) or not isinstance(r.setdefault("_meta", {}), dict):
+                    raise ValueError("not a report")
+            except (OSError, ValueError) as e:
+                log.warning("skipping %s: %s", p, e)
+                continue
+            r["_meta"]["id"] = p.stem
+            out.append(r)
+        return out
+
     def serials(self) -> list[str]:
         d = self.root / "headsets"
-        return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.exists() else []
+        if not d.exists():
+            return []
+        return sorted(p.name for p in d.iterdir() if p.is_dir() and SERIAL_RE.match(p.name))
 
     def reports(self, serial: str) -> list[dict]:
         d = self.headset_dir(serial)
-        if not d.exists():
+        if not d.is_dir():
             return []
-        out = []
-        for p in d.glob("*.json"):
-            r = json.loads(p.read_text())
-            r.setdefault("_meta", {})["id"] = p.stem
-            out.append(r)
+        out = self._json_files(d)
         out.sort(key=lambda r: (r["_meta"].get("recorded_utc", ""), KIND_ORDER.get(r["_meta"].get("kind"), 9)))
         return out
 
@@ -317,13 +399,12 @@ class Store:
             return []
         out = []
         for pd in sorted(d.iterdir()):
-            syncs = []
-            for p in pd.glob("*.json"):
-                r = json.loads(p.read_text())
-                r.setdefault("_meta", {})["id"] = p.stem
-                syncs.append(r)
+            a, sep, b = pd.name.partition("__")
+            if not (pd.is_dir() and sep and SERIAL_RE.match(a) and SERIAL_RE.match(b)):
+                log.warning("skipping %s: not a pair folder", pd)
+                continue
+            syncs = self._json_files(pd)
             syncs.sort(key=lambda r: r["_meta"].get("recorded_utc", ""))
-            a, b = pd.name.split("__")
             out.append({"a": a, "b": b, "syncs": syncs, "drift": pair_drift(syncs)})
         return out
 
@@ -485,32 +566,39 @@ def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetim
 def worker_state(status: dict, pending: list[dict], last_sync: dict | None, supervisor: str) -> dict:
     """What a factory worker sees on the kiosk: one colour, one instruction.
 
-    ``pending`` are this headset's inbox sessions not yet processed;
-    ``last_sync`` is the latest sync report for its pair, if any.
+    ``pending`` are this headset's inbox sessions not yet processed (see
+    ``App.pending_for``); ``last_sync`` is the latest sync report for its pair.
     Text is keyed by ``code`` so it can be translated on the screen.
+
+    Precedence is the RULES list below, first match wins. A measured
+    "cameras moved" comes first: a spinner must never hide "Don't use"; a fresh
+    upload may still outrank "needs a supervisor", since it can change that
+    answer. Only fresh work (queued / running / new / a clip still uploading)
+    counts as busy; a stuck ("stalled") or failed ("error") session is a
+    problem to act on, not a spinner.
     """
     sup = supervisor or "your supervisor"
-    busy = [s for s in pending if s["state"] in ("queued", "running", "new", "incomplete")]
-    errors = [s for s in pending if s["state"] == "error"]
-    if busy:
-        return {"code": "checking", "tone": "busy", "title": "Checking…",
-                "line": "Results in about a minute. Leave the headset in the dock."}
-    if status["code"] == "uncalibrated" or status["fix"] == "supervisor":
-        return {"code": "get_supervisor", "tone": "stop", "title": "Don't use",
-                "line": f"Take a spare headset. Give this one to {sup}."}
-    if status["fix"] == "swap":
-        return {"code": "swap", "tone": "stop", "title": "Don't use",
-                "line": f"The cameras moved. Take a spare headset and give this one to {sup}."}
-    if errors:
-        return {"code": "get_supervisor", "tone": "stop", "title": "Upload problem",
-                "line": f"Dock it again. If this stays, tell {sup}."}
-    if status["code"] == "redo":
-        return {"code": "redo", "tone": "redo", "title": "Do the board check again", "line": REDO_BOARD}
-    if last_sync is not None and not last_sync.get("passed"):
-        return {"code": "redo_sync", "tone": "redo", "title": "Do the sync again", "line": REDO_SYNC}
-    if status["code"] == "due":
-        return {"code": "due", "tone": "redo", "title": "Do the board check",
-                "line": "Hold the board in front of the headset for 20 seconds, then dock it."}
+    busy = any(s["state"] in ("queued", "running", "new", "incomplete") for s in pending)
+    problem = any(s["state"] in ("error", "stalled") for s in pending)
+    stop = lambda title, line, code="get_supervisor": {"code": code, "tone": "stop", "title": title, "line": line}
+    redo = lambda code, title, line: {"code": code, "tone": "redo", "title": title, "line": line}
+    RULES = [   # (applies?, screen)
+        (status["fix"] == "swap",
+         lambda: stop("Don't use", f"The cameras moved. Take a spare headset and give this one to {sup}.", "swap")),
+        (busy, lambda: {"code": "checking", "tone": "busy", "title": "Checking…",
+                        "line": "Results in about a minute. Leave the headset in the dock."}),
+        (status["code"] == "uncalibrated" or status["fix"] == "supervisor",
+         lambda: stop("Don't use", f"Take a spare headset. Give this one to {sup}.")),
+        (problem, lambda: stop("Upload problem", f"Dock it again. If this stays, tell {sup}.")),
+        (status["code"] == "redo", lambda: redo("redo", "Do the board check again", REDO_BOARD)),
+        (last_sync is not None and not last_sync.get("passed"),
+         lambda: redo("redo_sync", "Do the sync again", REDO_SYNC)),
+        (status["code"] == "due", lambda: redo("due", "Do the board check",
+                                               "Hold the board in front of the headset for 20 seconds, then dock it.")),
+    ]
+    for applies, screen in RULES:
+        if applies:
+            return screen()
     return {"code": "ready", "tone": "go", "title": "Ready", "line": "Go record."}
 
 

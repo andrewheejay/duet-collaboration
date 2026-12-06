@@ -36,6 +36,7 @@ function sessionPill(s) {
   if (s.state === "incomplete") return pill("neutral", "up", "Uploading");
   if (s.state === "new") return pill("neutral", "dot", "Not processed");
   if (s.state === "error") return pill("critical", "alert", "Could not process");
+  if (s.state === "stalled") return pill("critical", "alert", "Upload stalled");
   if (s.result && s.result.passed) return pill("good", "check", "Pass");
   return pill("critical", "x", "Fail");
 }
