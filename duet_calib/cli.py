@@ -223,6 +223,18 @@ def cmd_demo(a):
     return 0
 
 
+def cmd_serve(a):
+    from .server import serve
+    serve(a.data, a.inbox, a.host, a.port)
+    return 0
+
+
+def cmd_demo_fleet(a):
+    from .demo_fleet import make_demo_fleet
+    make_demo_fleet(a.inbox, quick=a.quick)
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="duetcal", description="Duet headset calibration and sync")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -287,6 +299,18 @@ def main(argv=None) -> int:
     m.add_argument("--out", default="demo_data")
     m.add_argument("--views", type=int, default=40)
     m.set_defaults(fn=cmd_demo)
+
+    v = sub.add_parser("serve", help="run the calibration dashboard (web UI) for the dock PC")
+    v.add_argument("--data", default="duet_data", help="folder for reports, settings and the ledger")
+    v.add_argument("--inbox", help="folder the dock uploads clips into (default: <data>/inbox)")
+    v.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to open it to the local network")
+    v.add_argument("--port", type=int, default=8765)
+    v.set_defaults(fn=cmd_serve)
+
+    f = sub.add_parser("demo-fleet", help="fill an inbox with two days of synthetic uploads from three headsets")
+    f.add_argument("--inbox", default="duet_data/inbox")
+    f.add_argument("--quick", action="store_true", help="fewer clips and poses, for a fast look")
+    f.set_defaults(fn=cmd_demo_fleet)
 
     a = p.parse_args(argv)
     return a.fn(a)

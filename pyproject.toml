@@ -14,3 +14,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["duet_calib"]
+
+[tool.setuptools.package-data]
+duet_calib = ["web/*"]

@@ -8,11 +8,45 @@ Calibration and sync engine for Duet stereo headsets. It does three jobs.
 
 The UX sits on top. Everything here is a Python library plus a CLI that writes JSON reports and exits with 0 on pass and 2 on fail.
 
+## Dashboard (the app)
+
+```bash
+pip install -e .
+duetcal demo-fleet --inbox duet_data/inbox     # optional: two days of synthetic uploads, ~1 min
+duetcal serve --data duet_data                 # open http://127.0.0.1:8765
+```
+
+Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, default `<data>/inbox`). The dashboard picks up each finished upload, runs the right job (full calibration, drift check or pair sync) and files the report under `<data>/`. Add `--host 0.0.0.0` to open it to the local network.
+
+| Page | What it answers |
+|---|---|
+| Fleet | Can each headset record right now? Ready, Check due, Recalibrate, Not calibrated |
+| Headset | Which recorded hours are purchasable, the calibration in use against its limits, and drift over time |
+| Inbox | What the dock uploaded, what is processing, and what failed and why |
+| Pairs | Clock offset and drift between the two headsets of a pair |
+| Setup | Measured square size, expected baseline, board PDF, phone sync page, file naming |
+
+**Upload names.** `<SERIAL>_<calib|check|sync>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores. Two headsets whose sync clips share a tag are treated as a pair.
+
+**Purchasability.** Every passing check or calibration is a point where the headset is known to be good. The time between two consecutive points is a window:
+
+| Window | Meaning | Sell? |
+|---|---|---|
+| Certified | good at the start, a passing check at the end, same calibration | yes, with the calibration listed |
+| Affected | the end check failed, or the window started with a failure | no, the cameras may have moved at any time inside it |
+| Unverified | recalibrated before anyone checked the old calibration | review |
+| Open | no end check yet | after the end-of-shift check |
+| Uncalibrated | no passing calibration yet | no |
+
+*Download certificate* on a headset page gives the buyer-facing JSON: the windows, the hours in each status, and the calibration to use for each certified window. Recordings are matched to windows by wall-clock time, so the sidecar's `wall_clock_at_start_ns` line matters. Without it, the file date is used and the UI flags it.
+
+Code: `fleet.py` (inbox parsing, store, window rules, no OpenCV), `jobs.py` (runs the engine, queue and inbox watcher), `server.py` (standard-library HTTP and JSON API), `web/` (UI, no build step), `demo_fleet.py`.
+
 ## Install
 
 ```bash
 pip install -e .          # gives you the `duetcal` command
-python -m pytest -q       # 11 ground-truth tests, about 1 min
+python -m pytest -q       # 21 tests (engine ground truth + dashboard), about 1 min
 ```
 
 ## Field routine

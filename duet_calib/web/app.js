@@ -1,0 +1,471 @@
+/* Duet calibration dashboard. No build step, no dependencies. */
+"use strict";
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? "–" : Number(v).toFixed(d));
+
+let STATE = null;
+let route = { name: "fleet" };
+let headsetCache = {};
+
+/* ---------------------------------------------------------------- icons */
+const ICON = {
+  check: '<path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  x: '<path d="M4.5 4.5l7 7m0-7l-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  clock: '<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 5v3.3l2.2 1.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  alert: '<path d="M8 2.2l6.2 11H1.8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 6.5v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.6" r=".9" fill="currentColor"/>',
+  dot: '<circle cx="8" cy="8" r="3.5" fill="currentColor"/>',
+  spin: '<path d="M8 2a6 6 0 1 1-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><animateTransform attributeName="transform" type="rotate" from="0 8 8" to="360 8 8" dur="0.9s" repeatCount="indefinite"/></path>',
+  up: '<path d="M8 12V4m-3.5 3.5L8 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+const icon = (name) => `<svg viewBox="0 0 16 16" aria-hidden="true">${ICON[name]}</svg>`;
+const pill = (tone, iconName, label, big) => `<span class="pill s-${tone}${big ? " big" : ""}">${icon(iconName)}${esc(label)}</span>`;
+
+const HEADSET_TONE = { ready: ["good", "check"], due: ["warning", "clock"], recalibrate: ["critical", "x"], uncalibrated: ["serious", "alert"] };
+const WINDOW_TONE = {
+  certified: ["good", "check", "Certified"], affected: ["critical", "x", "Affected"], unverified: ["warning", "alert", "Unverified"],
+  open: ["neutral", "dot", "Open"], uncalibrated: ["serious", "alert", "Uncalibrated"],
+};
+const KIND_LABEL = { calib: "Full calibration", check: "Drift check", sync: "Pair sync" };
+
+function sessionPill(s) {
+  if (s.state === "running") return pill("neutral", "spin", "Processing");
+  if (s.state === "queued") return pill("neutral", "clock", "Queued");
+  if (s.state === "incomplete") return pill("neutral", "up", "Uploading");
+  if (s.state === "new") return pill("neutral", "dot", "Not processed");
+  if (s.state === "error") return pill("critical", "alert", "Could not process");
+  if (s.result && s.result.passed) return pill("good", "check", "Pass");
+  return pill("critical", "x", "Fail");
+}
+
+/* ----------------------------------------------------------------- time */
+function ago(iso) {
+  if (!iso) return "never";
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 90) return "just now";
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 172800) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+const when = (iso) => (iso ? new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–");
+const hrs = (h) => (h >= 10 ? h.toFixed(0) : h.toFixed(1)) + " h";
+
+/* ------------------------------------------------------------------ api */
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || r.statusText);
+  return body;
+}
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => (t.hidden = true), 3200);
+}
+async function runSession(key) {
+  try {
+    await api("/api/run", { method: "POST", body: JSON.stringify({ key }) });
+    toast("Queued");
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+/* --------------------------------------------------------------- tooltip */
+document.addEventListener("mouseover", (e) => {
+  const el = e.target.closest("[data-tip]");
+  const tip = $("#tip");
+  if (!el) return void (tip.hidden = true);
+  tip.innerHTML = el.dataset.tip;
+  tip.hidden = false;
+});
+document.addEventListener("mousemove", (e) => {
+  const tip = $("#tip");
+  if (tip.hidden) return;
+  const x = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8);
+  const y = e.clientY + 16 + tip.offsetHeight > window.innerHeight ? e.clientY - tip.offsetHeight - 10 : e.clientY + 16;
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-run]");
+  if (b) { b.disabled = true; runSession(b.dataset.run); }
+});
+
+/* ---------------------------------------------------------------- views */
+function viewFleet() {
+  const hs = STATE.headsets;
+  const count = (c) => hs.filter((h) => h.status.code === c).length;
+  const running = STATE.sessions.filter((s) => s.state === "running" || s.state === "queued");
+  if (!hs.length) {
+    return `<div class="card empty"><h2>No headsets yet</h2>
+      <p>Clips the dock uploads to <code>${esc(STATE.inbox)}</code> show up here once they are processed.</p>
+      <p class="small">To try it with synthetic data: <code>duetcal demo-fleet --inbox ${esc(STATE.inbox)}</code></p>
+      <p><a href="#/setup">Setup and file naming</a></p></div>`;
+  }
+  const order = { recalibrate: 0, uncalibrated: 1, due: 2, ready: 3 };
+  const sorted = [...hs].sort((a, b) => order[a.status.code] - order[b.status.code] || a.serial.localeCompare(b.serial));
+  return `
+  <div class="page-head"><div><h1>Fleet</h1><p>Can each headset record data a buyer will accept, right now?</p></div></div>
+  <div class="strip">
+    ${stat("Ready to record", count("ready"), "good", "check")}
+    ${stat("Check due", count("due"), "warning", "clock")}
+    ${stat("Recalibrate", count("recalibrate"), "critical", "x")}
+    ${stat("Not calibrated", count("uncalibrated"), "serious", "alert")}
+  </div>
+  ${running.length ? `<div class="card" style="margin-bottom:20px"><h2>Processing uploads</h2>${running.map(jobRow).join("")}</div>` : ""}
+  <div class="fleet">${sorted.map(headsetCard).join("")}</div>`;
+}
+function stat(label, n, tone, ic) {
+  return `<div class="stat">${pill(tone, ic, label)}<div class="v">${n}</div></div>`;
+}
+function jobRow(s) {
+  const j = s.job || {};
+  return `<div class="row" style="margin-top:10px"><span class="mono" style="min-width:230px">${esc(KIND_LABEL[s.kind])} · ${esc(s.serials.join(" + "))}</span>
+    <div class="bar" style="flex:1"><i style="width:${Math.round((j.fraction || 0) * 100)}%"></i></div>
+    <span class="small muted" style="min-width:280px">${esc(j.message || "")}</span></div>`;
+}
+function headsetCard(h) {
+  const [tone, ic] = HEADSET_TONE[h.status.code];
+  const lc = h.last_check;
+  const hours = h.hours || {};
+  const hourBits = ["certified", "affected", "unverified"].filter((k) => hours[k] > 0.01)
+    .map((k) => `${hrs(hours[k])} ${k}`).join(" · ");
+  return `<a class="hs c-${tone}" href="#/headset/${encodeURIComponent(h.serial)}">
+    <div class="row" style="justify-content:space-between"><span class="serial">${esc(h.serial)}</span>${pill(tone, ic, h.status.label)}</div>
+    <div class="action">${esc(h.status.action)}</div>
+    <dl>
+      <dt>Baseline</dt><dd>${h.baseline_mm ? fmt(h.baseline_mm) + " mm" : "–"}</dd>
+      <dt>Last check</dt><dd>${lc ? `${ago(lc._meta.recorded_utc)} · ${lc.passed ? "pass" : "fail"}${lc.rotation_drift_deg !== undefined ? ` · ${fmt(lc.rotation_drift_deg, 3)}°` : ""}` : "none"}</dd>
+      <dt>Hours</dt><dd>${hourBits || "–"}</dd>
+    </dl>
+    ${h.status.warnings.length ? `<div class="small" style="margin-top:10px;color:var(--warning-ink)">${icon("alert").replace("<svg", '<svg style="width:12px;height:12px;vertical-align:-1px"')} ${esc(h.status.warnings[0])}</div>` : ""}
+  </a>`;
+}
+
+/* -------------------------------------------------------------- headset */
+function viewHeadset(serial) {
+  const d = headsetCache[serial];
+  if (!d) return `<p class="muted">Loading ${esc(serial)}…</p>`;
+  const [tone, ic] = HEADSET_TONE[d.status.code];
+  const reps = d.reports;
+  const cals = reps.filter((r) => r._meta.kind === "calib");
+  const checks = reps.filter((r) => r._meta.kind === "check");
+  const cal = [...cals].reverse().find((r) => r.passed) || cals[cals.length - 1];
+  return `
+  <div class="page-head"><div><p class="small"><a href="#/">Fleet</a> /</p><h1 class="mono">${esc(serial)}</h1></div>
+    <div class="row no-print">
+      <a class="btn" href="/api/headsets/${encodeURIComponent(serial)}/certificate">Download certificate (JSON)</a>
+      <button class="btn" onclick="window.print()">Print</button>
+    </div></div>
+  <div class="stack">
+    <div class="banner s-${tone}">${pill(tone, ic, d.status.label, true)}<div><div class="what">${esc(d.status.action)}</div>
+      ${d.status.warnings.length ? `<ul class="warn-list">${d.status.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}</div></div>
+    ${d.pending.length ? `<div class="card no-print"><h2>In the inbox</h2>${sessionTable(d.pending, false)}</div>` : ""}
+    ${windowsCard(d.windows)}
+    <div class="grid cols-2">
+      ${cal ? calibrationCard(serial, cal) : `<div class="card"><h2>Calibration</h2><p class="muted">No calibration yet. Record the six-pose board session and dock the headset.</p></div>`}
+      ${driftCard(checks)}
+    </div>
+    ${checksCard(serial, checks)}
+    ${reportsCard(serial, reps)}
+  </div>`;
+}
+
+function windowsCard(ws) {
+  if (!ws.length) return "";
+  const t0 = new Date(ws[0].start).getTime();
+  const t1 = new Date(ws[ws.length - 1].end).getTime();
+  const span = Math.max(t1 - t0, 1);
+  const totals = {};
+  ws.forEach((w) => (totals[w.status] = (totals[w.status] || 0) + (new Date(w.end) - new Date(w.start)) / 3.6e6));
+  const segs = ws.map((w) => {
+    const dur = (new Date(w.end) - new Date(w.start)) / 3.6e6;
+    const pct = ((new Date(w.end) - new Date(w.start)) / span) * 100;
+    const [, , label] = WINDOW_TONE[w.status];
+    const tip = `<b>${esc(label)}</b> · ${hrs(dur)}<br>${esc(when(w.start))} → ${esc(when(w.end))}<br>${esc(w.reason)}`;
+    return `<div class="seg ${w.status}" style="flex:${Math.max(pct, 0.6)}" data-tip="${esc(tip)}">${pct > 9 ? esc(label) : ""}</div>`;
+  }).join("");
+  const rows = ws.map((w) => {
+    const [tone, ic, label] = WINDOW_TONE[w.status];
+    return `<tr><td>${pill(tone, ic, label)}</td><td class="num">${esc(when(w.start))}</td><td class="num">${w.end_event ? esc(when(w.end)) : "now"}</td>
+      <td class="num">${hrs((new Date(w.end) - new Date(w.start)) / 3.6e6)}</td><td>${esc(w.reason)}</td>
+      <td class="mono small">${esc(w.calibration_id || "–")}</td></tr>`;
+  }).reverse().join("");
+  return `<div class="card"><h2>Which recorded hours are purchasable</h2>
+    <p class="muted small" style="margin-top:-6px">Each window runs from one check to the next. Recordings inside a certified window were made with both cameras verified at both ends.</p>
+    <div class="timeline" role="img" aria-label="Timeline of calibration windows">${segs}</div>
+    <div class="axis"><span>${esc(when(ws[0].start))}</span><span>now</span></div>
+    <div class="legend">${Object.entries(WINDOW_TONE).filter(([k]) => totals[k]).map(([k, [tone, , label]]) =>
+      `<span><i class="seg ${k}" style="display:inline-block"></i>${label} ${hrs(totals[k])}</span>`).join("")}</div>
+    <details style="margin-top:12px"><summary class="small muted" style="cursor:pointer">Table view</summary>
+    <table style="margin-top:8px"><thead><tr><th>Status</th><th class="num">From</th><th class="num">To</th><th class="num">Length</th><th>Why</th><th>Calibration</th></tr></thead>
+    <tbody>${rows}</tbody></table></details></div>`;
+}
+
+function mark(ok) { return ok ? `<span class="ok-mark">${icon("check").replace("<svg", '<svg style="width:13px;height:13px;vertical-align:-2px"')} ok</span>` : `<span class="bad-mark">${icon("x").replace("<svg", '<svg style="width:13px;height:13px;vertical-align:-2px"')} over</span>`; }
+
+function calibrationCard(serial, c) {
+  const th = c.thresholds || {};
+  const st = c.stereo || {};
+  const cov = Math.min(c.left?.coverage ?? 0, c.right?.coverage ?? 0);
+  const pr = c.pairing || {};
+  const dropped = (pr.left_frames_without_partner || 0) + (pr.right_frames_without_partner || 0);
+  const base = th.baseline_mm;
+  const row = (name, val, limit, ok) => `<tr><td>${name}</td><td class="num">${val}</td><td class="num muted">${limit}</td><td>${ok === null ? "" : mark(ok)}</td></tr>`;
+  return `<div class="card"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Calibration in use</h2>
+      <a class="btn sm no-print" href="/api/reports/${encodeURIComponent(serial)}/${encodeURIComponent(c._meta.id)}">Download JSON</a></div>
+    <p class="small muted">Recorded ${esc(when(c._meta.recorded_utc))} · ${esc(c.model || "")} lens model · ${c.passed ? "passed" : "<b>failed</b>"}
+      ${c._meta.measured_square_mm ? ` · square ${fmt(c._meta.measured_square_mm, 2)} mm (measured)` : " · square size not measured"}</p>
+    ${c.reasons && c.reasons.length ? `<ul class="reasons">${c.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
+    <table class="metrics"><thead><tr><th>Measure</th><th class="num">Value</th><th class="num">Limit</th><th></th></tr></thead><tbody>
+      ${base ? row("Baseline (camera spacing)", fmt(st.baseline_mm) + " mm", `${base[0]} ± ${base[1]} mm`, Math.abs(st.baseline_mm - base[0]) <= base[1])
+             : row("Baseline (camera spacing)", fmt(st.baseline_mm) + " mm", "–", null)}
+      ${row("Left camera error", fmt(c.left?.rms_px) + " px", "≤ " + th.max_mono_rms_px, c.left?.rms_px <= th.max_mono_rms_px)}
+      ${row("Right camera error", fmt(c.right?.rms_px) + " px", "≤ " + th.max_mono_rms_px, c.right?.rms_px <= th.max_mono_rms_px)}
+      ${row("Stereo error", fmt(st.rms_px) + " px", "≤ " + th.max_stereo_rms_px, st.rms_px <= th.max_stereo_rms_px)}
+      ${row("Rectified row mismatch", fmt(st.epipolar_median_px) + " px", "≤ " + th.max_epipolar_px, st.epipolar_median_px <= th.max_epipolar_px)}
+      ${row("Image coverage", Math.round(cov * 100) + "%", "≥ " + Math.round(th.min_coverage * 100) + "%", cov >= th.min_coverage)}
+      ${row("Stereo views", st.views ?? "–", "≥ " + th.min_views, (st.views ?? 0) >= th.min_views)}
+      ${row("Frames dropped", dropped, pr.paired_by === "timestamp" ? "skipped by timestamp" : "paired by number", pr.paired_by === "timestamp" || dropped === 0)}
+      ${row("Left/right skew (max)", pr.lr_skew_max_ms == null ? "–" : fmt(pr.lr_skew_max_ms) + " ms", "≤ 1 ms", pr.lr_skew_max_ms == null ? null : pr.lr_skew_max_ms <= 1)}
+    </tbody></table></div>`;
+}
+
+function chart(points, { limit, unit, digits, title, symmetric }) {
+  if (!points.length) return `<p class="muted small">No checks yet.</p>`;
+  const W = 520, H = 180, L = 44, R = 70, T = 12, B = 26;
+  const vals = points.map((p) => p.y);
+  let hi = Math.max(limit * 1.4, ...vals.map(Math.abs)) * 1.05;
+  let lo = symmetric ? -hi : 0;
+  const x = (i) => L + (points.length === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (points.length - 1));
+  const y = (v) => T + ((hi - v) * (H - T - B)) / (hi - lo);
+  const ticks = [lo, (lo + hi) / 2, hi].map((v) => `<line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>
+    <text class="axis-text" x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v.toFixed(digits)}</text>`).join("");
+  const lims = (symmetric ? [limit, -limit] : [limit]).map((l, k) => `<line class="limit" x1="${L}" x2="${W - R}" y1="${y(l)}" y2="${y(l)}"/>
+    ${k === 0 ? `<text class="limit-text" x="${W - R + 6}" y="${y(l) + 4}">limit ${l.toFixed(digits)}${unit}</text>` : ""}`).join("");
+  const path = points.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p.y).toFixed(1)}`).join("");
+  const dots = points.map((p, i) => {
+    p = { ...p, fail: Math.abs(p.y) > limit };  // flag this measure only, not the whole check
+    const tip = `<b>${esc(p.label)}</b><br>${esc(title)}: ${p.y.toFixed(digits)}${unit}<br>${p.fail ? "over the limit" : "within the limit"} of ${limit}${unit}`;
+    return `<circle class="pt${p.fail ? " fail" : ""}" cx="${x(i)}" cy="${y(p.y)}" r="4.5"/>
+      ${p.fail ? `<text class="limit-text" x="${x(i)}" y="${y(p.y) - 10}" text-anchor="middle">✕ over</text>` : ""}
+      <circle class="hit" cx="${x(i)}" cy="${y(p.y)}" r="13" data-tip="${esc(tip)}"/>`;
+  }).join("");
+  const xl = points.map((p, i) => (points.length <= 8 || i % Math.ceil(points.length / 8) === 0)
+    ? `<text class="axis-text" x="${x(i)}" y="${H - 6}" text-anchor="middle">${esc(p.short)}</text>` : "").join("");
+  return `<div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} per check">${ticks}${lims}
+    <path class="series" d="${path}"/>${dots}${xl}</svg></div>`;
+}
+
+function driftCard(checks) {
+  const scored = checks.filter((c) => c.rotation_drift_deg !== undefined);
+  const pts = (f) => scored.map((c) => ({
+    y: f(c), label: `${when(c._meta.recorded_utc)}${c._meta.tag ? " · " + c._meta.tag : ""}`,
+    short: new Date(c._meta.recorded_utc).toLocaleDateString([], { month: "numeric", day: "numeric" }) + (c._meta.tag ? " " + c._meta.tag.slice(0, 8) : ""),
+  }));
+  const th = (scored[0] && scored[0].thresholds) || { max_rotation_drift_deg: 0.1, max_baseline_drift_mm: 1.0 };
+  return `<div class="card"><h2>Drift since calibration</h2>
+    <h3>Rotation between the cameras (°)</h3>
+    ${chart(pts((c) => c.rotation_drift_deg), { limit: th.max_rotation_drift_deg, unit: "°", digits: 2, title: "Rotation drift" })}
+    <h3 style="margin-top:14px">Baseline change (mm)</h3>
+    ${chart(pts((c) => c.baseline_mm_now - c.baseline_mm_saved), { limit: th.max_baseline_drift_mm, unit: " mm", digits: 1, title: "Baseline change", symmetric: true })}
+  </div>`;
+}
+
+function checksCard(serial, checks) {
+  if (!checks.length) return "";
+  const rows = [...checks].reverse().map((c) => `<tr>
+    <td>${c.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail")}</td>
+    <td class="num">${esc(when(c._meta.recorded_utc))}</td><td class="mono small">${esc(c._meta.tag || "")}</td>
+    <td class="num">${c.rotation_drift_deg !== undefined ? fmt(c.rotation_drift_deg, 3) + "°" : "–"}</td>
+    <td class="num">${c.baseline_mm_now !== undefined ? (c.baseline_mm_now - c.baseline_mm_saved >= 0 ? "+" : "") + fmt(c.baseline_mm_now - c.baseline_mm_saved) + " mm" : "–"}</td>
+    <td class="num">${c.cross_err_median_px !== undefined ? fmt(c.cross_err_median_px) + " px" : "–"}</td>
+    <td class="num">${c.frames_scored ?? "–"}</td>
+    <td>${c.reasons && c.reasons.length ? `<ul class="reasons" style="margin:0">${c.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : `<span class="muted small">${esc(c.action || "")}</span>`}</td>
+    <td class="no-print"><a class="small" href="/api/reports/${encodeURIComponent(serial)}/${encodeURIComponent(c._meta.id)}">JSON</a></td></tr>`).join("");
+  return `<div class="card"><h2>Drift checks</h2><div style="overflow-x:auto"><table>
+    <thead><tr><th>Result</th><th class="num">Recorded</th><th>Tag</th><th class="num">Rotation</th><th class="num">Baseline Δ</th><th class="num">Cross error</th><th class="num">Frames</th><th>Notes</th><th class="no-print"></th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
+}
+
+function reportsCard(serial, reps) {
+  const cals = reps.filter((r) => r._meta.kind === "calib");
+  if (!cals.length) return "";
+  return `<div class="card no-print"><h2>Calibration history</h2><table><thead><tr><th>Result</th><th class="num">Recorded</th><th class="num">Baseline</th><th class="num">Stereo error</th><th>Notes</th><th></th></tr></thead><tbody>
+    ${[...cals].reverse().map((c) => `<tr><td>${c.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail")}</td>
+      <td class="num">${esc(when(c._meta.recorded_utc))}</td><td class="num">${c.stereo ? fmt(c.stereo.baseline_mm) + " mm" : "–"}</td>
+      <td class="num">${c.stereo ? fmt(c.stereo.rms_px) + " px" : "–"}</td>
+      <td>${(c.reasons || []).map(esc).join("; ") || '<span class="muted">–</span>'}</td>
+      <td><a class="small" href="/api/reports/${encodeURIComponent(serial)}/${encodeURIComponent(c._meta.id)}">JSON</a></td></tr>`).join("")}
+  </tbody></table></div>`;
+}
+
+/* ---------------------------------------------------------------- inbox */
+function sessionTable(sessions, showSerial = true) {
+  const rows = sessions.map((s) => {
+    const j = s.job;
+    const busy = s.state === "running" || s.state === "queued";
+    const detail = s.state === "running" && j ? `<div class="bar" style="margin-top:6px"><i style="width:${Math.round(j.fraction * 100)}%"></i></div><div class="small muted">${esc(j.message)}</div>`
+      : s.state === "error" ? `<div class="small" style="color:var(--critical-ink)">${esc((s.result && s.result.error) || (j && j.message) || "")}</div>`
+      : s.problems.length ? `<div class="small muted">${s.problems.map(esc).join("; ")}</div>` : "";
+    const warn = s.warnings.length ? `<div class="small" style="color:var(--warning-ink)">${s.warnings.map(esc).join("; ")}</div>` : "";
+    const btn = busy || !s.complete ? "" : `<button class="btn sm" data-run="${esc(s.key)}">${s.state === "new" ? "Process" : "Rerun"}</button>`;
+    return `<tr><td>${sessionPill(s)}</td><td>${esc(KIND_LABEL[s.kind])}</td>
+      ${showSerial ? `<td class="mono">${s.serials.map((x) => `<a href="#/headset/${encodeURIComponent(x)}">${esc(x)}</a>`).join(" + ")}</td>` : ""}
+      <td class="mono small">${esc(s.tag || "–")}</td><td class="num">${esc(when(s.recorded_utc))}${s.time_source !== "sidecar" ? ' <span class="muted small">(file date)</span>' : ""}</td>
+      <td style="min-width:240px">${detail}${warn}</td><td class="no-print">${btn}</td></tr>`;
+  }).join("");
+  return `<div style="overflow-x:auto"><table><thead><tr><th>State</th><th>Type</th>${showSerial ? "<th>Headset</th>" : ""}<th>Tag</th><th class="num">Recorded</th><th>Details</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function viewInbox() {
+  const ss = STATE.sessions;
+  const auto = STATE.settings.auto_process;
+  return `<div class="page-head"><div><h1>Inbox</h1><p>Clips uploaded by the dock to <code>${esc(STATE.inbox)}</code></p></div>
+    <div>${auto ? pill("good", "check", "Auto-processing on") : pill("neutral", "dot", "Auto-processing off")}</div></div>
+  ${ss.length ? `<div class="card">${sessionTable(ss)}</div>` :
+    `<div class="card empty"><h2>The inbox is empty</h2><p>Name clips like <code>HB-0042_check_d2start_L.mp4</code> with a <code>.ts.csv</code> sidecar each. See <a href="#/setup">Setup</a>.</p></div>`}`;
+}
+
+/* ---------------------------------------------------------------- pairs */
+function viewPairs() {
+  const ps = STATE.pairs;
+  const pending = STATE.sessions.filter((s) => s.kind === "sync" && s.state !== "done");
+  if (!ps.length && !pending.length) {
+    return `<div class="page-head"><div><h1>Pairs</h1></div></div><div class="card empty"><h2>No pair syncs yet</h2>
+      <p>At the start and end of each shift both workers look at the sync page on a phone for 10 seconds.<br>
+      Upload <code>HB-0041_sync_d2start_L.mp4</code> and <code>HB-0042_sync_d2start_L.mp4</code> (same tag) and they are matched as a pair.</p></div>`;
+  }
+  return `<div class="page-head"><div><h1>Pairs</h1><p>Clock offset between the two headsets of a pair, so their recordings line up to the frame.</p></div></div>
+  <div class="stack">
+  ${pending.length ? `<div class="card"><h2>Syncs in the inbox</h2>${sessionTable(pending)}</div>` : ""}
+  ${ps.map((p) => {
+    const last = [...p.syncs].reverse().find((s) => s.passed);
+    const dr = p.drift[p.drift.length - 1];
+    return `<div class="card"><div class="row" style="justify-content:space-between"><h2 class="mono" style="margin:0">${esc(p.a)} + ${esc(p.b)}</h2>
+      ${last ? pill("good", "check", "Synced " + ago(last._meta.recorded_utc)) : pill("critical", "x", "No good sync")}</div>
+      <div class="strip" style="grid-template-columns:repeat(3,1fr);margin:14px 0">
+        <div class="stat"><div class="muted small">Offset (B − A)</div><div class="v">${last ? fmt(last.offset_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
+        <div class="stat"><div class="muted small">Uncertainty</div><div class="v">${last ? "± " + fmt(last.std_err_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
+        <div class="stat"><div class="muted small">Clock drift</div><div class="v">${dr ? fmt(dr.drift_ppm, 1) : "–"}<span class="small muted"> ppm</span></div>
+          <div class="small muted">${dr ? `over ${hrs(dr.hours)}, ≈ ${fmt(Math.abs(dr.drift_ppm) * 3.6, 0)} ms per hour` : "needs two syncs"}</div></div>
+      </div>
+      <table><thead><tr><th>Result</th><th class="num">Recorded</th><th>Tag</th><th class="num">Offset</th><th class="num">± err</th><th class="num">Code changes</th><th>Notes</th></tr></thead><tbody>
+      ${[...p.syncs].reverse().map((s) => `<tr><td>${s.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail")}</td>
+        <td class="num">${esc(when(s._meta.recorded_utc))}</td><td class="mono small">${esc(s._meta.tag || "–")}</td>
+        <td class="num">${fmt(s.offset_ms, 1)} ms</td><td class="num">${fmt(s.std_err_ms, 1)} ms</td><td class="num">${s.n_transitions}</td>
+        <td class="small muted">${(s.notes || []).concat(s.reasons || []).map(esc).join("; ")}</td></tr>`).join("")}
+      </tbody></table></div>`;
+  }).join("")}</div>`;
+}
+
+/* ---------------------------------------------------------------- setup */
+function viewSetup() {
+  const s = STATE.settings;
+  const num = (k, step) => `<input type="number" step="${step}" name="${k}" value="${s[k] ?? ""}">`;
+  return `<div class="page-head"><div><h1>Setup</h1><p>Settings apply to clips processed from now on.</p></div></div>
+  <div class="grid cols-2">
+  <form class="card" id="settings"><h2>Settings</h2><div class="form">
+    <label>Measured square size (mm)</label>${num("measured_square_mm", "0.01")}
+    <div class="hint">Caliper reading of one printed square. Printers scale 1 to 3%, which scales the baseline by the same amount.</div>
+    <label>Expected baseline (mm)</label>${num("expected_baseline_mm", "0.1")}
+    <label>Baseline tolerance (mm)</label>${num("baseline_tol_mm", "0.1")}
+    <label>Check due after (hours)</label>${num("check_due_hours", "0.5")}
+    <label>Use every Nth frame</label>${num("step", "1")}
+    <label>Lens model</label><select name="model"><option value="rational"${s.model === "rational" ? " selected" : ""}>Rational (wide lenses, default)</option><option value="standard"${s.model === "standard" ? " selected" : ""}>Standard</option></select>
+    <label>Board spec file</label><input type="text" name="board_json" value="${esc(s.board_json || "")}" placeholder="default 11 × 8 board">
+    <label>Process uploads automatically</label><div><input type="checkbox" name="auto_process"${s.auto_process ? " checked" : ""}></div>
+    <div></div><div><button class="btn primary" type="submit">Save</button></div>
+  </div></form>
+  <div class="stack">
+    <div class="card"><h2>Print and display</h2>
+      <div class="row"><a class="btn" href="/api/assets/board.pdf">Board PDF (A3)</a><a class="btn" href="/api/assets/sync.html">Phone sync page</a></div>
+      <p class="small muted">Print at 100% / actual size and check the 100 mm line. Mount flat on matte foam board. Hold it 25 to 55 cm from the headset.</p></div>
+    <div class="card"><h2>Field routine</h2><ol class="routine">
+      <li><b>New headset, after a drop, or after a failed check:</b> full calibration, six board poses (2 min).</li>
+      <li><b>Every shift start and end:</b> both workers look at the sync page for 10 s, then hold the board in front of each headset for 20 s.</li>
+      <li><b>Dock the headsets.</b> Results appear here in about a minute.</li></ol></div>
+    <div class="card"><h2>Upload file names</h2>
+      <pre class="naming mono">&lt;SERIAL&gt;_&lt;calib|check|sync&gt;[_&lt;tag&gt;]_&lt;L|R|SBS&gt;.mp4
+&lt;same name&gt;.ts.csv
+
+HB-0042_calib_L.mp4
+HB-0042_check_d2start_R.mp4
+HB-0041_sync_d2start_L.mp4</pre>
+      <p class="small muted">Tags have no underscores. Two headsets with sync clips under the same tag are one pair. Each sidecar starts with <code># wall_clock_at_start_ns=…</code> so results land at the right time.</p></div>
+  </div></div>`;
+}
+
+document.addEventListener("submit", async (e) => {
+  if (e.target.id !== "settings") return;
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const body = {};
+  for (const k of ["measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours", "step", "model", "board_json"]) body[k] = f.get(k);
+  body.auto_process = f.get("auto_process") === "on";
+  try {
+    await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
+    toast("Settings saved");
+    refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+/* --------------------------------------------------------------- router */
+function parseRoute() {
+  const h = location.hash.replace(/^#\/?/, "");
+  const [a, b] = h.split("/");
+  if (a === "headset" && b) return { name: "headset", serial: decodeURIComponent(b) };
+  if (["inbox", "pairs", "setup"].includes(a)) return { name: a };
+  return { name: "fleet" };
+}
+
+function render() {
+  if (!STATE) return;
+  // Don't re-render a form the user is typing in.
+  if (route.name === "setup" && document.activeElement && document.activeElement.closest("#settings")) return;
+  const v = $("#view");
+  const html = route.name === "headset" ? viewHeadset(route.serial) : route.name === "inbox" ? viewInbox()
+    : route.name === "pairs" ? viewPairs() : route.name === "setup" ? viewSetup() : viewFleet();
+  if (v._html !== html) {
+    const open = [...v.querySelectorAll("details[open]")].length;
+    v.innerHTML = html;
+    v._html = html;
+    if (open) v.querySelectorAll("details").forEach((d) => (d.open = true));
+  }
+  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === (route.name === "headset" ? "fleet" : route.name)));
+  const n = STATE.sessions.filter((s) => s.state !== "done").length;
+  const badge = $("#inbox-badge");
+  badge.hidden = !n;
+  badge.textContent = n;
+  document.title = route.name === "headset" ? `${route.serial} · Duet calibration` : "Duet calibration";
+}
+
+async function refresh() {
+  try {
+    STATE = await api("/api/state");
+    if (route.name === "headset") headsetCache[route.serial] = await api(`/api/headsets/${encodeURIComponent(route.serial)}`);
+    $("#conn").className = "conn";
+    $("#conn").textContent = "live";
+  } catch (e) {
+    $("#conn").className = "conn down";
+    $("#conn").textContent = "dashboard server not reachable";
+  }
+  render();
+}
+
+window.addEventListener("hashchange", () => {
+  route = parseRoute();
+  $("#view")._html = null;
+  window.scrollTo(0, 0);
+  refresh();
+});
+route = parseRoute();
+refresh();
+setInterval(refresh, 2000);

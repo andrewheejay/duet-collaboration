@@ -1,0 +1,241 @@
+"""Local web dashboard: ``duetcal serve``.
+
+Standard library only (no web framework), so it runs on any dock PC that
+can run the engine. Binds to localhost unless told otherwise.
+
+API (all JSON)
+  GET  /api/state                         fleet, inbox sessions, live jobs, pairs, settings
+  GET  /api/headsets/<serial>             reports, windows, status
+  GET  /api/headsets/<serial>/certificate buyer-facing certificate
+  GET  /api/reports/<serial>/<id>         one raw report (download)
+  POST /api/run        {"key": ...}       process an inbox session now
+  POST /api/settings   {...}              change settings
+  GET  /api/assets/board.pdf | sync.html  printable board, phone sync page
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .fleet import Store, certificate, headset_status, iso, parse_iso, to_jsonable, utcnow, windows
+from .jobs import Processor
+
+WEB = Path(__file__).parent / "web"
+
+
+class App:
+    def __init__(self, data: str | Path, inbox: str | Path | None = None):
+        self.store = Store(data)
+        self.inbox = Path(inbox) if inbox else self.store.root / "inbox"
+        self.inbox.mkdir(parents=True, exist_ok=True)
+        self.proc = Processor(self.store, self.inbox)
+
+    # views ---------------------------------------------------------------
+    def headset_summary(self, serial: str) -> dict:
+        reps = self.store.reports(serial)
+        st = headset_status(reps, float(self.store.settings()["check_due_hours"]))
+        ws = windows(reps)
+        cal = next((r for r in reversed(reps) if r["_meta"]["kind"] == "calib" and r.get("passed")), None)
+        checks = [r for r in reps if r["_meta"]["kind"] == "check"]
+        hours = {}
+        for w in ws:
+            hours[w["status"]] = hours.get(w["status"], 0) + (parse_iso(w["end"]) - parse_iso(w["start"])).total_seconds() / 3600
+        return {
+            "serial": serial, "status": st,
+            "baseline_mm": cal["stereo"]["baseline_mm"] if cal else None,
+            "last_check": _slim(checks[-1]) if checks else None,
+            "n_checks": len(checks), "hours": hours,
+        }
+
+    def state(self) -> dict:
+        sessions = self.proc.snapshot()
+        serials = set(self.store.serials())
+        for s in sessions:
+            serials.update(s["serials"])
+        return {
+            "now": iso(utcnow()),
+            "inbox": str(self.inbox),
+            "settings": self.store.settings(),
+            "headsets": [self.headset_summary(s) for s in sorted(serials)],
+            "sessions": sessions,
+            "pairs": [{"a": p["a"], "b": p["b"], "syncs": [_slim(s) for s in p["syncs"]], "drift": p["drift"]}
+                      for p in self.store.pairs()],
+        }
+
+    def headset(self, serial: str) -> dict:
+        reps = self.store.reports(serial)
+        return {
+            "serial": serial,
+            "status": headset_status(reps, float(self.store.settings()["check_due_hours"])),
+            "windows": windows(reps),
+            "reports": [_slim(r) for r in reps],
+            "pending": [s for s in self.proc.snapshot() if serial in s["serials"] and s["state"] != "done"],
+        }
+
+
+def _slim(r: dict) -> dict:
+    """A report without the bulky per-frame arrays, for the UI."""
+    drop = {"frames", "rectification"}
+    out = {k: v for k, v in r.items() if k not in drop}
+    if "stereo" in out:
+        out["stereo"] = {k: v for k, v in out["stereo"].items() if k != "frames_used"}
+    return out
+
+
+SERIAL = r"([A-Za-z0-9][A-Za-z0-9-]*)"
+ROUTES = [
+    ("GET", re.compile(r"^/api/state$"), "get_state"),
+    ("GET", re.compile(rf"^/api/headsets/{SERIAL}$"), "get_headset"),
+    ("GET", re.compile(rf"^/api/headsets/{SERIAL}/certificate$"), "get_certificate"),
+    ("GET", re.compile(rf"^/api/reports/{SERIAL}/([A-Za-z0-9_-]+)$"), "get_report"),
+    ("GET", re.compile(r"^/api/assets/(board\.pdf|sync\.html)$"), "get_asset"),
+    ("POST", re.compile(r"^/api/run$"), "post_run"),
+    ("POST", re.compile(r"^/api/settings$"), "post_settings"),
+]
+
+
+def make_handler(app: App):
+    class H(BaseHTTPRequestHandler):
+        server_version = "duetcal"
+
+        def log_message(self, fmt, *args):  # quiet: the UI polls every 2 s
+            pass
+
+        # plumbing ------------------------------------------------------
+        def _send(self, code, body: bytes, ctype: str, extra: dict | None = None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, data, code=200, extra=None):
+            self._send(code, json.dumps(data, default=to_jsonable).encode(), "application/json", extra)
+
+        def _error(self, code, msg):
+            self._json({"error": msg}, code)
+
+        def _body(self) -> dict:
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+        def _dispatch(self, method):
+            path = urllib.parse.urlparse(self.path).path
+            for m, rx, name in ROUTES:
+                if m == method and (g := rx.match(path)):
+                    try:
+                        return getattr(self, name)(*g.groups())
+                    except (KeyError, FileNotFoundError) as e:
+                        return self._error(404, str(e).strip("'"))
+                    except ValueError as e:
+                        return self._error(400, str(e))
+            if method == "GET":
+                return self.static(path)
+            self._error(404, "not found")
+
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_POST(self):
+            # Same-origin only: a page on another site must not trigger jobs.
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
+                return self._error(403, "cross-origin request refused")
+            self._dispatch("POST")
+
+        # routes ----------------------------------------------------------
+        def get_state(self):
+            self._json(app.state())
+
+        def get_headset(self, serial):
+            self._json(app.headset(serial.upper()))
+
+        def get_certificate(self, serial):
+            serial = serial.upper()
+            cert = certificate(serial, app.store.reports(serial))
+            self._json(cert, extra={"Content-Disposition": f'attachment; filename="{serial}_certificate.json"'})
+
+        def get_report(self, serial, rid):
+            p = app.store.report_path(serial.upper(), rid)
+            if not p.exists():
+                raise FileNotFoundError("no such report")
+            self._send(200, p.read_bytes(), "application/json",
+                       {"Content-Disposition": f'attachment; filename="{serial.upper()}_{rid}.json"'})
+
+        def get_asset(self, name):
+            from .board import BoardSpec, write_printable
+            from .sync import write_sync_page
+            out = app.store.root / "assets"
+            out.mkdir(exist_ok=True)
+            if name == "board.pdf":
+                s = app.store.settings()
+                spec = BoardSpec.load(s["board_json"]) if s.get("board_json") else BoardSpec()
+                p = write_printable(spec, out / "duet_board.pdf", page="A3")
+                self._send(200, Path(p).read_bytes(), "application/pdf",
+                           {"Content-Disposition": 'attachment; filename="duet_board.pdf"'})
+            else:
+                p = write_sync_page(out / "duet_sync.html")
+                self._send(200, Path(p).read_bytes(), "text/html; charset=utf-8",
+                           {"Content-Disposition": 'attachment; filename="duet_sync.html"'})
+
+        def post_run(self):
+            key = self._body().get("key")
+            app.proc.scan()
+            self._json(app.proc.enqueue(key))
+
+        def post_settings(self):
+            body = self._body()
+            clean = {}
+            for k, v in body.items():
+                if k in ("measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours"):
+                    clean[k] = None if v in (None, "") else float(v)
+                elif k == "step":
+                    clean[k] = max(1, int(v))
+                elif k == "auto_process":
+                    clean[k] = bool(v)
+                elif k == "model":
+                    if v not in ("rational", "standard"):
+                        raise ValueError("model must be rational or standard")
+                    clean[k] = v
+                elif k == "board_json":
+                    if v and not Path(v).exists():
+                        raise ValueError(f"board file {v} does not exist")
+                    clean[k] = v or None
+            self._json(app.store.update_settings(clean))
+
+        def static(self, path):
+            if path in ("", "/"):
+                path = "/index.html"
+            p = (WEB / path.lstrip("/")).resolve()
+            if WEB.resolve() not in p.parents or not p.is_file():
+                return self._error(404, "not found")
+            ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
+            self._send(200, p.read_bytes(), ctype)
+
+    return H
+
+
+def serve(data: str, inbox: str | None, host: str = "127.0.0.1", port: int = 8765) -> None:
+    app = App(data, inbox)
+    app.proc.start()
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    print(f"Duet calibration dashboard on http://{host}:{port}")
+    print(f"  inbox: {app.inbox}   (the dock uploads clips here)")
+    print(f"  data:  {app.store.root}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.proc.stop()
+        httpd.server_close()

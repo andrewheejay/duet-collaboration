@@ -1,0 +1,302 @@
+"""Run inbox sessions through the engine and file the reports.
+
+One worker thread processes sessions one at a time (calibration is CPU
+heavy, and two at once would only make both slower). A watcher thread
+rescans the inbox and queues finished uploads when auto-processing is on.
+"""
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import cv2
+
+from .board import BoardSpec
+from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
+from .check import CheckThresholds, quick_check
+from .detect import BoardDetector
+from .fleet import Session, Store, iso, read_sidecar_anchor, report_id, scan_inbox, utcnow
+from .io import PairingStats, iter_frames, iter_stereo
+from .sync import estimate_offset, read_codes
+
+
+class JobError(Exception):
+    """A failure with a message an ops person can act on."""
+
+
+def _frame_count(path: str) -> int:
+    cap = cv2.VideoCapture(path)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    return n
+
+
+def _stereo_kwargs(f: dict) -> dict:
+    if "SBS" in f:
+        return dict(sbs=f["SBS"], timestamps=f.get("SBS_ts"))
+    return dict(left=f["L"], right=f["R"], left_timestamps=f.get("L_ts"), right_timestamps=f.get("R_ts"))
+
+
+def _pairing(stats: PairingStats) -> dict:
+    return stats.to_dict()
+
+
+def _meta(session: Session, **extra) -> dict:
+    return {"kind": session.kind, "session_key": session.key, "tag": session.tag,
+            "recorded_utc": session.recorded_utc, "time_source": session.time_source,
+            "files": session.files, "fingerprint": session.fingerprint,
+            "processed_utc": iso(utcnow()), "warnings": session.warnings, **extra}
+
+
+def run_calibration(session: Session, store: Store, settings: dict, progress) -> Path:
+    serial = session.serials[0]
+    f = session.files[serial]
+    spec = BoardSpec.load(settings["board_json"]) if settings.get("board_json") else BoardSpec()
+    if settings.get("measured_square_mm"):
+        spec = spec.with_measured_square(float(settings["measured_square_mm"]))
+    step = int(settings.get("step") or 3)
+    total = max(_frame_count(f.get("L") or f["SBS"]) // step, 1)
+    stats = PairingStats()
+    frames = iter_stereo(**_stereo_kwargs(f), step=step, stats=stats)
+    views, size, ml, mr = collect_views(frames, BoardDetector(spec),
+                                        progress=lambda k, n: progress(f"finding the board: frame {k + 1} of ~{total}, "
+                                                                       f"{n} usable views", (k + 1) / total * 0.8))
+    progress("solving the lens and stereo model", 0.85)
+    th = Thresholds()
+    if settings.get("expected_baseline_mm"):
+        th.baseline_mm = (float(settings["expected_baseline_mm"]), float(settings.get("baseline_tol_mm") or 2.0))
+    res = calibrate_stereo(views, size, ml, mr, spec, model=settings.get("model") or "rational",
+                           thresholds=th, serial=serial)
+    data = res.data
+    data.setdefault("passed", res.passed)
+    data.setdefault("reasons", res.reasons)
+    data["pairing"] = _pairing(stats)
+    data["_meta"] = _meta(session, measured_square_mm=settings.get("measured_square_mm"))
+    rid = report_id("calib", session.recorded_utc, session.tag)
+    return store.save_report(store.headset_dir(serial), rid, data)
+
+
+def run_check(session: Session, store: Store, settings: dict, progress) -> Path:
+    serial = session.serials[0]
+    cal_report = store.latest_passing_calibration(serial, before_utc=session.recorded_utc)
+    if cal_report is None:
+        raise JobError(f"{serial} has no passing calibration from before this check. Run a full calibration first.")
+    cal_id = cal_report["_meta"]["id"]
+    cal = load_calibration(store.report_path(serial, cal_id))
+    spec = BoardSpec.from_dict(cal["board"])
+    f = session.files[serial]
+    step = int(settings.get("step") or 3)
+    total = max(_frame_count(f.get("L") or f["SBS"]) // step, 1)
+    stats = PairingStats()
+    views, size, _, _ = collect_views(iter_stereo(**_stereo_kwargs(f), step=step, stats=stats), BoardDetector(spec),
+                                      progress=lambda k, n: progress(f"finding the board: frame {k + 1} of ~{total}, "
+                                                                     f"{n} usable views", (k + 1) / total * 0.9))
+    progress("comparing against the saved calibration", 0.95)
+    th = CheckThresholds()
+    rep = quick_check(cal, views, size, th)
+    rep["thresholds"] = dict(th.__dict__)
+    rep.setdefault("action", "Recalibrate this headset before recording")
+    rep["serial"] = serial
+    rep["pairing"] = _pairing(stats)
+    rep["_meta"] = _meta(session, calibration_id=cal_id)
+    return store.save_report(store.headset_dir(serial), report_id("check", session.recorded_utc, session.tag), rep)
+
+
+def _codes(f: dict, progress, label: str, frac0: float):
+    video = f.get("L") or f["SBS"]
+    ts = f.get("L_ts") if "L" in f else f.get("SBS_ts")
+    sbs = "L" not in f
+    total = max(_frame_count(video), 1)
+
+    def frames():
+        for k, (i, t, img) in enumerate(iter_frames(video, ts)):
+            if k % 30 == 0:
+                progress(f"reading sync codes from {label}: frame {k + 1} of ~{total}", frac0 + 0.45 * k / total)
+            yield i, t, (img[:, : img.shape[1] // 2] if sbs else img)
+
+    return read_codes(frames()), ts
+
+
+def run_sync(session: Session, store: Store, settings: dict, progress) -> Path:
+    a, b = session.serials
+    (ta, ca), tsa = _codes(session.files[a], progress, a, 0.0)
+    (tb, cb), tsb = _codes(session.files[b], progress, b, 0.45)
+    notes = []
+    # Device clocks are usually boot-relative, so turn the wall-clock anchors
+    # into a rough host-clock offset; the sync code only resolves +/-35 s.
+    coarse = 0.0
+    anc_a = read_sidecar_anchor(Path(tsa)) if tsa else None
+    anc_b = read_sidecar_anchor(Path(tsb)) if tsb else None
+    if anc_a and anc_b:
+        coarse = ((anc_b[1] - anc_b[0]) - (anc_a[1] - anc_a[0])) / 1e9
+    else:
+        notes.append("no wall-clock anchors in the sidecars; assumed the two headset clocks agree to within 35 s")
+    progress("matching code changes between the two headsets", 0.95)
+    try:
+        r = estimate_offset(ta, ca, tb, cb, coarse_offset_s=coarse)
+    except ValueError as e:
+        raise JobError(str(e)) from e
+    rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, **r.to_dict(),
+           "coarse_offset_s": coarse,
+           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
+           "how_to_use": "t_B = t_A + offset_ms / 1000 (host clocks)"}
+    rep["notes"] = list(rep.get("notes", [])) + notes
+    rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
+    rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
+    rep["_meta"] = _meta(session)
+    return store.save_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep)
+
+
+RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync}
+
+
+# --------------------------------------------------------------------------
+class Processor:
+    """Job queue + worker + inbox watcher. All state is visible via ``snapshot``."""
+
+    def __init__(self, store: Store, inbox: Path, scan_every_s: float = 5.0):
+        self.store, self.inbox, self.scan_every_s = store, Path(inbox), scan_every_s
+        self.q: queue.Queue[str] = queue.Queue()
+        self.jobs: dict[str, dict] = {}        # session key -> live job state
+        self.sessions: dict[str, Session] = {}
+        self._sizes: dict[str, str] = {}       # key -> fingerprint seen on the previous scan
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+    # scanning -----------------------------------------------------------
+    def scan(self) -> list[Session]:
+        found = scan_inbox(self.inbox)
+        with self._lock:
+            self.sessions = {s.key: s for s in found}
+        return found
+
+    def state_of(self, s: Session, ledger: dict) -> str:
+        job = self.jobs.get(s.key)
+        if job and job["state"] in ("queued", "running"):
+            return job["state"]
+        e = ledger.get(s.key)
+        if e and e.get("fingerprint") == s.fingerprint:
+            return e.get("state", "done")
+        return "incomplete" if not s.complete else "new"
+
+    def _auto_tick(self) -> None:
+        found = self.scan()
+        if not self.store.settings().get("auto_process"):
+            return
+        ledger = self.store.ledger()
+        for s in found:
+            # Only queue once the upload has stopped changing for one scan.
+            stable = self._sizes.get(s.key) == s.fingerprint
+            self._sizes[s.key] = s.fingerprint
+            if stable and self.state_of(s, ledger) == "new":
+                self.enqueue(s.key)
+
+    def _watch(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._auto_tick()
+            except Exception:  # never let the watcher die
+                traceback.print_exc()
+            self._stop.wait(self.scan_every_s)
+
+    # jobs ---------------------------------------------------------------
+    def enqueue(self, key: str) -> dict:
+        with self._lock:
+            s = self.sessions.get(key)
+            if s is None:
+                raise KeyError("no such session in the inbox")
+            if not s.complete:
+                raise ValueError("; ".join(s.problems))
+            j = self.jobs.get(key)
+            if j and j["state"] in ("queued", "running"):
+                return j
+            j = {"key": key, "kind": s.kind, "serials": s.serials, "state": "queued", "message": "waiting",
+                 "fraction": 0.0, "queued_utc": iso(utcnow())}
+            self.jobs[key] = j
+        self.q.put(key)
+        return j
+
+    def _work(self) -> None:
+        while not self._stop.is_set():
+            try:
+                key = self.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._run(key)
+
+    def _run(self, key: str) -> None:
+        with self._lock:
+            s = self.sessions.get(key)
+            j = self.jobs[key]
+        if s is None:
+            j.update(state="error", message="the files left the inbox before processing")
+            return
+        j.update(state="running", message="starting", started_utc=iso(utcnow()))
+
+        def progress(msg, frac):
+            j.update(message=msg, fraction=max(0.0, min(1.0, float(frac))))
+
+        try:
+            path = RUNNERS[s.kind](s, self.store, self.store.settings(), progress)
+            rep = json.loads(path.read_text())
+            state = "done"
+            j.update(state=state, message=("PASS" if rep.get("passed") else "FAIL"), fraction=1.0,
+                     passed=bool(rep.get("passed")), report=str(path.relative_to(self.store.root)))
+            self.store.mark(key, fingerprint=s.fingerprint, state=state, passed=bool(rep.get("passed")),
+                            report=j["report"], processed_utc=iso(utcnow()), error=None)
+        except JobError as e:
+            j.update(state="error", message=str(e))
+            self.store.mark(key, fingerprint=s.fingerprint, state="error", error=str(e), processed_utc=iso(utcnow()))
+        except Exception as e:
+            traceback.print_exc()
+            msg = f"{type(e).__name__}: {e}"
+            j.update(state="error", message=msg)
+            self.store.mark(key, fingerprint=s.fingerprint, state="error", error=msg, processed_utc=iso(utcnow()))
+        j["finished_utc"] = iso(utcnow())
+
+    def run_now(self, key: str) -> dict:
+        """Process synchronously (used by tests and the CLI)."""
+        self.scan()
+        self.enqueue(key)
+        self.q.get_nowait()
+        self._run(key)
+        return self.jobs[key]
+
+    def start(self) -> None:
+        """Start the worker and the watcher. The watcher always rescans (so the
+        inbox view stays fresh); the auto_process setting decides whether it
+        also queues new sessions."""
+        self.scan()
+        threading.Thread(target=self._work, daemon=True, name="duet-worker").start()
+        threading.Thread(target=self._watch, daemon=True, name="duet-watch").start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def snapshot(self) -> list[dict]:
+        ledger = self.store.ledger()
+        out = []
+        with self._lock:
+            sessions = list(self.sessions.values())
+        for s in sessions:
+            d = s.to_dict()
+            d["state"] = self.state_of(s, ledger)
+            led = ledger.get(s.key) if ledger.get(s.key, {}).get("fingerprint") == s.fingerprint else None
+            job = self.jobs.get(s.key)
+            d["job"] = job
+            d["result"] = led
+            out.append(d)
+        out.sort(key=lambda d: d["recorded_utc"], reverse=True)
+        return out
+
+
+def wait_idle(p: Processor, timeout_s: float = 600) -> None:
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        if p.q.empty() and not any(j["state"] in ("queued", "running") for j in p.jobs.values()):
+            return
+        time.sleep(0.5)

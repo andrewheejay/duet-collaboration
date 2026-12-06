@@ -1,0 +1,466 @@
+"""Fleet bookkeeping for the dashboard: inbox sessions, the report store, and
+the rules that decide whether a headset's recordings are purchasable.
+
+Nothing here touches OpenCV, so it is fast and easy to test.
+
+Inbox file names
+----------------
+The dock uploads every clip into one inbox folder. A file name says which
+headset it came from, what the clip is for, and which camera::
+
+    <SERIAL>_<kind>[_<tag>]_<cam>.<ext>      plus  <same name>.ts.csv
+
+    HB-0042_calib_L.mp4            HB-0042_calib_L.ts.csv
+    HB-0042_check_d2start_R.mp4    HB-0042_check_d2start_R.ts.csv
+    HB-0041_sync_d2start_L.mp4     (sync needs the left camera only)
+
+``kind`` is calib, check or sync. ``cam`` is L, R or SBS (one side-by-side
+video). ``tag`` is free text without underscores; two headsets whose sync
+clips share a tag are treated as one pair session.
+
+Purchasability
+--------------
+Every passing check or calibration is a point in time where the headset is
+known to be good. The span between two consecutive points is a *window*:
+
+- certified:  good at the start, a passing check at the end, same calibration
+- affected:   the end check failed (or the start was already bad); the
+              headset may have moved at any time inside, so the whole window
+              is suspect
+- unverified: good at the start, but the headset was recalibrated before
+              anyone checked it again, so nobody knows if it held
+- open:       good at the start and no end check yet (recording now)
+- uncalibrated: no passing calibration yet
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi"}
+NAME_RE = re.compile(
+    r"^(?P<serial>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<kind>calib|check|sync)(?:_(?P<tag>[A-Za-z0-9-]+))?_(?P<cam>L|R|SBS)$",
+    re.IGNORECASE,
+)
+SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+KIND_ORDER = {"calib": 0, "check": 1, "sync": 2}
+
+
+def utcnow() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def iso(t: _dt.datetime) -> str:
+    return t.astimezone(_dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_iso(s: str) -> _dt.datetime:
+    return _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def to_jsonable(o):
+    """json.dumps default: numpy scalars and arrays, paths."""
+    if hasattr(o, "tolist"):
+        return o.tolist()
+    if hasattr(o, "item"):
+        return o.item()
+    if isinstance(o, Path):
+        return str(o)
+    raise TypeError(f"not JSON serializable: {type(o).__name__}")
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=to_jsonable))
+    os.replace(tmp, path)  # atomic, so the UI never reads half a file
+
+
+# --------------------------------------------------------------------------
+# Sidecar timing
+# --------------------------------------------------------------------------
+def read_sidecar_anchor(ts_path: Path) -> tuple[int, int] | None:
+    """(wall_clock_at_start_ns, first t_host_ns) from a headset sidecar, if present."""
+    wall = first = None
+    try:
+        with open(ts_path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    m = re.search(r"wall_clock_at_start_ns\s*=\s*(\d+)", line)
+                    if m:
+                        wall = int(m.group(1))
+                    continue
+                parts = line.split(",")
+                if len(parts) >= 2 and parts[0].strip().isdigit():
+                    first = int(float(parts[-1]))
+                    break
+    except OSError:
+        return None
+    if wall is None or first is None:
+        return None
+    return wall, first
+
+
+# --------------------------------------------------------------------------
+# Inbox
+# --------------------------------------------------------------------------
+@dataclass
+class Session:
+    key: str
+    kind: str
+    serials: list[str]
+    tag: str
+    files: dict[str, dict[str, str]]      # serial -> {"L": path, "L_ts": path, ...}
+    recorded_utc: str
+    time_source: str                       # "sidecar" or "file time"
+    fingerprint: str
+    complete: bool
+    problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return dict(self.__dict__)
+
+
+def _sidecar_for(video: Path) -> Path | None:
+    p = video.with_name(video.stem + ".ts.csv")
+    return p if p.exists() else None
+
+
+def scan_inbox(inbox: Path) -> list[Session]:
+    """Group the inbox files into sessions. Unrecognised files are ignored."""
+    if not inbox.exists():
+        return []
+    groups: dict[tuple, dict[str, dict[str, Path]]] = {}
+    for p in sorted(inbox.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in VIDEO_EXT or p.name.startswith("."):
+            continue
+        m = NAME_RE.match(p.stem)
+        if not m:
+            continue
+        serial, kind = m["serial"].upper(), m["kind"].lower()
+        tag, cam = (m["tag"] or ""), m["cam"].upper()
+        gkey = (kind, tag) if kind == "sync" else (kind, tag, serial)
+        files = groups.setdefault(gkey, {}).setdefault(serial, {})
+        files[cam] = p
+        ts = _sidecar_for(p)
+        if ts:
+            files[cam + "_ts"] = ts
+
+    sessions = []
+    for gkey, by_serial in groups.items():
+        kind, tag = gkey[0], gkey[1]
+        serials = sorted(by_serial)
+        problems, warnings = [], []
+        if kind == "sync":
+            key = f"sync:{tag}:{'+'.join(serials)}"
+            if len(serials) != 2:
+                problems.append(f"sync tag '{tag or '(none)'}' has {len(serials)} headset(s); a pair needs exactly 2")
+            for s in serials:
+                f = by_serial[s]
+                if "L" not in f and "SBS" not in f:
+                    problems.append(f"{s}: waiting for the left camera clip")
+                elif not (f.get("L_ts") or f.get("SBS_ts")):
+                    warnings.append(f"{s}: no timestamp sidecar; timing comes from the video frame rate")
+        else:
+            s = serials[0]
+            key = f"{kind}:{s}:{tag}"
+            f = by_serial[s]
+            if "SBS" not in f:
+                for cam, name in (("L", "left"), ("R", "right")):
+                    if cam not in f:
+                        problems.append(f"waiting for the {name} camera clip")
+                if "L" in f and "R" in f and not (f.get("L_ts") and f.get("R_ts")):
+                    warnings.append("no timestamp sidecars: left/right frames are paired by number, "
+                                    "so one dropped frame will mismatch every pair after it")
+
+        # When was this recorded? Prefer the sidecar wall-clock anchor.
+        recorded, source = None, "file time"
+        for s in serials:
+            for cam in ("L", "SBS", "R"):
+                ts = by_serial[s].get(cam + "_ts")
+                a = read_sidecar_anchor(ts) if ts else None
+                if a:
+                    recorded, source = _dt.datetime.fromtimestamp(a[0] / 1e9, _dt.timezone.utc), "sidecar"
+                    break
+            if recorded:
+                break
+        all_paths = [p for f in by_serial.values() for p in f.values()]
+        if recorded is None:
+            recorded = _dt.datetime.fromtimestamp(min(p.stat().st_mtime for p in all_paths), _dt.timezone.utc)
+            warnings.append("recording time taken from the file date; add wall_clock_at_start_ns to the sidecar")
+
+        h = hashlib.sha1()
+        for p in sorted(all_paths):
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_size}:{int(st.st_mtime)}".encode())
+        sessions.append(Session(
+            key=key, kind=kind, serials=serials, tag=tag,
+            files={s: {k: str(v) for k, v in f.items()} for s, f in by_serial.items()},
+            recorded_utc=iso(recorded), time_source=source, fingerprint=h.hexdigest()[:16],
+            complete=not problems, problems=problems, warnings=warnings,
+        ))
+    sessions.sort(key=lambda s: (s.recorded_utc, KIND_ORDER[s.kind], s.key))
+    return sessions
+
+
+# --------------------------------------------------------------------------
+# Store
+# --------------------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "board_json": None,               # path; None = the default 11x8 board
+    "measured_square_mm": None,       # caliper reading of the printed board
+    "expected_baseline_mm": 60.0,
+    "baseline_tol_mm": 2.0,
+    "model": "rational",
+    "step": 3,                        # use every Nth frame
+    "check_due_hours": 14.0,          # a check older than this means "check due"
+    "auto_process": True,
+}
+
+
+class Store:
+    """Everything the dashboard writes lives under one data folder.
+
+    data/
+      settings.json
+      ledger.json                     session key -> what happened to it
+      headsets/<SERIAL>/<report id>.json   calibrations and checks
+      pairs/<A>__<B>/<report id>.json      syncs
+    """
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+
+    # settings ---------------------------------------------------------
+    def settings(self) -> dict:
+        p = self.root / "settings.json"
+        s = dict(DEFAULT_SETTINGS)
+        if p.exists():
+            s.update(json.loads(p.read_text()))
+        return s
+
+    def update_settings(self, changes: dict) -> dict:
+        with self.lock:
+            s = self.settings()
+            for k, v in changes.items():
+                if k not in DEFAULT_SETTINGS:
+                    raise ValueError(f"unknown setting {k}")
+                s[k] = v
+            write_json(self.root / "settings.json", s)
+            return s
+
+    # ledger -----------------------------------------------------------
+    def ledger(self) -> dict:
+        p = self.root / "ledger.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def mark(self, key: str, **entry) -> None:
+        with self.lock:
+            led = self.ledger()
+            led[key] = {**led.get(key, {}), **entry}
+            write_json(self.root / "ledger.json", led)
+
+    # reports ----------------------------------------------------------
+    def headset_dir(self, serial: str) -> Path:
+        if not SERIAL_RE.match(serial):
+            raise ValueError("bad serial")
+        return self.root / "headsets" / serial
+
+    def pair_dir(self, a: str, b: str) -> Path:
+        if not (SERIAL_RE.match(a) and SERIAL_RE.match(b)):
+            raise ValueError("bad serial")
+        return self.root / "pairs" / f"{a}__{b}"
+
+    def save_report(self, folder: Path, rid: str, data: dict) -> Path:
+        with self.lock:
+            p = folder / f"{rid}.json"
+            write_json(p, data)
+            return p
+
+    def serials(self) -> list[str]:
+        d = self.root / "headsets"
+        return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.exists() else []
+
+    def reports(self, serial: str) -> list[dict]:
+        d = self.headset_dir(serial)
+        if not d.exists():
+            return []
+        out = []
+        for p in d.glob("*.json"):
+            r = json.loads(p.read_text())
+            r.setdefault("_meta", {})["id"] = p.stem
+            out.append(r)
+        out.sort(key=lambda r: (r["_meta"].get("recorded_utc", ""), KIND_ORDER.get(r["_meta"].get("kind"), 9)))
+        return out
+
+    def report_path(self, serial: str, rid: str) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", rid):
+            raise ValueError("bad report id")
+        return self.headset_dir(serial) / f"{rid}.json"
+
+    def pairs(self) -> list[dict]:
+        d = self.root / "pairs"
+        if not d.exists():
+            return []
+        out = []
+        for pd in sorted(d.iterdir()):
+            syncs = []
+            for p in pd.glob("*.json"):
+                r = json.loads(p.read_text())
+                r.setdefault("_meta", {})["id"] = p.stem
+                syncs.append(r)
+            syncs.sort(key=lambda r: r["_meta"].get("recorded_utc", ""))
+            a, b = pd.name.split("__")
+            out.append({"a": a, "b": b, "syncs": syncs, "drift": pair_drift(syncs)})
+        return out
+
+    def latest_passing_calibration(self, serial: str, before_utc: str | None = None) -> dict | None:
+        best = None
+        for r in self.reports(serial):
+            m = r["_meta"]
+            if m.get("kind") != "calib" or not r.get("passed"):
+                continue
+            if before_utc and m["recorded_utc"] > before_utc:
+                continue
+            best = r
+        return best
+
+
+def report_id(kind: str, recorded_utc: str, tag: str) -> str:
+    stamp = recorded_utc.replace("-", "").replace(":", "").replace("Z", "")
+    return f"{stamp}_{kind}" + (f"_{tag}" if tag else "")
+
+
+# --------------------------------------------------------------------------
+# Purchasability
+# --------------------------------------------------------------------------
+def _event(r: dict) -> dict:
+    m = r["_meta"]
+    return {"id": m["id"], "kind": m["kind"], "t": m["recorded_utc"], "passed": bool(r.get("passed")),
+            "calibration_id": m["id"] if m["kind"] == "calib" else m.get("calibration_id"),
+            "reasons": r.get("reasons", [])}
+
+
+def windows(reports: list[dict], now: _dt.datetime | None = None) -> list[dict]:
+    """Split a headset's history into windows and grade each one (see module doc)."""
+    now = now or utcnow()
+    ev = [_event(r) for r in reports if r.get("_meta", {}).get("kind") in ("calib", "check")]
+    ev.sort(key=lambda e: (e["t"], KIND_ORDER[e["kind"]]))
+    out = []
+    active = None  # id of the calibration in force
+    for i, e in enumerate(ev):
+        if e["kind"] == "calib" and e["passed"]:
+            active = e["id"]
+        nxt = ev[i + 1] if i + 1 < len(ev) else None
+        w = {"start": e["t"], "end": nxt["t"] if nxt else iso(now), "calibration_id": active,
+             "start_event": e["id"], "end_event": nxt["id"] if nxt else None}
+        if active is None:
+            w.update(status="uncalibrated", reason="no passing calibration yet")
+        elif not e["passed"]:
+            what = "check" if e["kind"] == "check" else "calibration"
+            w.update(status="affected", reason=f"starts with a failed {what}; do not record until it is fixed")
+            if e["kind"] == "check":
+                w["calibration_id"] = None
+        elif nxt is None:
+            w.update(status="open", reason="no end check yet")
+        elif nxt["kind"] == "calib":
+            w.update(status="unverified", reason="recalibrated before anyone checked the old calibration")
+        elif not nxt["passed"]:
+            w.update(status="affected", reason="end check failed: " + "; ".join(nxt["reasons"]))
+        elif nxt["calibration_id"] != active:
+            w.update(status="unverified", reason="end check was scored against a different calibration")
+        else:
+            w.update(status="certified", reason="passing checks at both ends")
+        out.append(w)
+    return out
+
+
+def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetime | None = None) -> dict:
+    """One headline per headset, in the words an ops person acts on."""
+    now = now or utcnow()
+    cal = [r for r in reports if r["_meta"].get("kind") == "calib"]
+    good_cal = [r for r in cal if r.get("passed")]
+    ev = [r for r in reports if r["_meta"].get("kind") in ("calib", "check")]
+    last = ev[-1] if ev else None
+    warnings = []
+    if good_cal and not good_cal[-1]["_meta"].get("measured_square_mm"):
+        warnings.append("calibrated with the nominal square size; measure the printed board with calipers")
+    if last is not None:
+        pr = last.get("pairing") or {}
+        if pr.get("paired_by") == "frame index":
+            warnings.append("last clip had no timestamp sidecars")
+        if (pr.get("lr_skew_max_ms") or 0) > 1.0:
+            warnings.append(f"left/right cameras up to {pr['lr_skew_max_ms']:.1f} ms apart (spec 1 ms)")
+
+    if not good_cal:
+        if cal:
+            st = ("recalibrate", "Calibration failed", "Redo the full calibration: " + "; ".join(cal[-1].get("reasons", [])))
+        else:
+            st = ("uncalibrated", "Not calibrated", "Run a full calibration before recording")
+    elif not last["passed"]:
+        what = "Check failed" if last["_meta"]["kind"] == "check" else "Calibration failed"
+        st = ("recalibrate", what, "Recalibrate this headset before recording")
+    else:
+        age_h = (now - parse_iso(last["_meta"]["recorded_utc"])).total_seconds() / 3600
+        if age_h > check_due_hours:
+            st = ("due", "Check due", f"Last good check was {age_h:.0f} h ago; run the 20 s board check")
+        else:
+            st = ("ready", "Ready", "OK to record")
+    code, label, action = st
+    return {"code": code, "label": label, "action": action, "warnings": warnings,
+            "last_event_utc": last["_meta"]["recorded_utc"] if last else None,
+            "calibration_id": good_cal[-1]["_meta"]["id"] if good_cal else None}
+
+
+def certificate(serial: str, reports: list[dict], now: _dt.datetime | None = None) -> dict:
+    """What a buyer gets: which hours are good and which calibration goes with them."""
+    now = now or utcnow()
+    ws = windows(reports, now)
+    cals = {r["_meta"]["id"]: r for r in reports if r["_meta"].get("kind") == "calib"}
+
+    def hours(st):
+        return round(sum((parse_iso(w["end"]) - parse_iso(w["start"])).total_seconds()
+                         for w in ws if w["status"] == st) / 3600, 2)
+
+    return {
+        "schema": "duet.purchasability_certificate/1",
+        "serial": serial,
+        "generated_utc": iso(now),
+        "summary_hours": {s: hours(s) for s in ("certified", "affected", "unverified", "open", "uncalibrated")},
+        "how_to_use": ("Recordings whose wall-clock time falls in a 'certified' window were made with both cameras "
+                       "verified against the listed calibration at both ends. Use that calibration file for them. "
+                       "Do not sell recordings from 'affected' or 'uncalibrated' windows without recalibrating; "
+                       "'unverified' and 'open' windows need review."),
+        "windows": ws,
+        "calibrations": {cid: {k: c.get(k) for k in ("created_utc", "image_size", "model", "left", "right", "stereo",
+                                                      "rectification", "board")}
+                         for cid, c in cals.items() if any(w["calibration_id"] == cid for w in ws)},
+    }
+
+
+def pair_drift(syncs: list[dict]) -> list[dict]:
+    """Clock drift between consecutive passing syncs of one pair."""
+    ok = [s for s in syncs if s.get("passed")]
+    out = []
+    for s0, s1 in zip(ok, ok[1:]):
+        dt = (parse_iso(s1["_meta"]["recorded_utc"]) - parse_iso(s0["_meta"]["recorded_utc"])).total_seconds()
+        if dt <= 0:
+            continue
+        ppm = (s1["offset_ms"] - s0["offset_ms"]) / dt * 1000.0
+        out.append({"from": s0["_meta"]["id"], "to": s1["_meta"]["id"], "hours": round(dt / 3600, 2),
+                    "drift_ppm": ppm,
+                    "offset_ms_at_start": s0["offset_ms"],
+                    "how_to_use": "offset_ms(t) = offset_ms_at_start + drift_ppm/1000 * (t - start), t in seconds"})
+    return out
