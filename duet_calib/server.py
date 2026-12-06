@@ -25,7 +25,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .fleet import (Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable, utcnow, windows,
+from .fleet import (SESSION_STATES, UNREADABLE, Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable, utcnow, windows,
                     worker_state)
 from .jobs import Processor
 
@@ -46,9 +46,12 @@ class App:
         """This headset's unprocessed uploads: the one definition of "pending"
         shared by the dashboard, the detail page and the kiosk.
 
-        An incomplete session last touched more than STALL_AFTER_S ago (or older
-        than the headset's last report) is not in flight: it is reported as
-        state "stalled" so it surfaces as a problem, never a spinner."""
+        An incomplete session (one clip still missing) is judged on two things:
+          - touched within STALL_AFTER_S: still uploading, so it stays "incomplete" (busy);
+          - untouched longer and NEWER than the headset's last report: "stalled"
+            (a problem to surface, never a spinner);
+          - untouched longer and OLDER than the last report: superseded, skipped,
+            exactly like a superseded error."""
         now = utcnow().timestamp()
         out = []
         for s in sessions:
@@ -58,8 +61,9 @@ class App:
                 continue                                    # superseded by a later report
             if s["state"] == "new" and not settings.get("auto_process"):
                 continue                                    # "new" only moves when auto is on
-            if s["state"] == "incomplete" and (s["recorded_utc"] < last_report
-                                               or now - _last_touch(s, now) > STALL_AFTER_S):
+            if s["state"] == "incomplete" and now - _last_touch(s, now) > STALL_AFTER_S:
+                if s["recorded_utc"] < last_report:
+                    continue                                # abandoned and superseded
                 s = {**s, "state": "stalled"}
             out.append(s)
         return out
@@ -70,7 +74,7 @@ class App:
         st = headset_status(reps, settings["check_due_hours"])
         sessions = self.proc.snapshot() if sessions is None else sessions
         pairs = self.store.pairs() if pairs is None else pairs
-        last_report = reps[-1]["_meta"]["recorded_utc"] if reps else ""
+        last_report = _last_report(reps)
         pending = self.pending_for(serial, sessions, last_report, settings)
         # A failed sync only matters while it is the latest sync and still recent.
         last_sync = None
@@ -105,23 +109,29 @@ class App:
             "now": iso(utcnow()),
             "inbox": str(self.inbox),
             "settings": self.store.settings(),
+            "session_states": SESSION_STATES,
             "headsets": [self.headset_summary(s, sessions, pairs) for s in sorted(serials)],
             "sessions": sessions,
-            "pairs": [{"a": p["a"], "b": p["b"], "syncs": [_slim(s) for s in p["syncs"]], "drift": p["drift"]}
+            "pairs": [{"a": p["a"], "b": p["b"], "syncs": [_slim(s) for s in p["syncs"]], "drift": p["drift"],
+                       "unreadable": p["unreadable"]}
                       for p in pairs],
         }
 
     def headset(self, serial: str) -> dict:
         reps = self.store.reports(serial)
         settings = self.store.settings()
-        last_report = reps[-1]["_meta"]["recorded_utc"] if reps else ""
+        last_report = _last_report(reps)
         return {
             "serial": serial,
             "status": headset_status(reps, settings["check_due_hours"]),
             "windows": windows(reps),
-            "reports": [_slim(r) for r in reps],
+            "reports": [_slim(r) for r in reps if r["_meta"].get("kind") != UNREADABLE],
             "pending": self.pending_for(serial, self.proc.snapshot(), last_report, settings),
         }
+
+
+def _last_report(reps: list[dict]) -> str:
+    return max((r["_meta"]["recorded_utc"] for r in reps if r["_meta"].get("kind") != UNREADABLE), default="")
 
 
 def _last_touch(s: dict, default: float) -> float:

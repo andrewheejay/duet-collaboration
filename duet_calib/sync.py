@@ -289,25 +289,6 @@ def estimate_offset(
     )
 
 
-def drift_between_sessions(start: OffsetResult, start_time_a_s: float,
-                           end: OffsetResult, end_time_a_s: float) -> dict:
-    """Clock drift from a sync at shift start and one at shift end.
-
-    This is far more accurate than the rate from a single 10 s window.
-    Returns offset as a linear function of headset A time.
-    """
-    dt = end_time_a_s - start_time_a_s
-    if dt <= 0:
-        raise ValueError("end sync must come after start sync")
-    drift_ms_per_s = (end.offset_ms - start.offset_ms) / dt
-    return {
-        "drift_ppm": drift_ms_per_s * 1000.0,  # ms/s -> ppm
-        "offset_ms_at_start": start.offset_ms,
-        "start_time_a_s": start_time_a_s,
-        "offset_ms_per_s": drift_ms_per_s,
-        "how_to_use": "offset_ms(t_a) = offset_ms_at_start + offset_ms_per_s * (t_a - start_time_a_s)",
-    }
-
 
 def lr_consistency(codes_l: Sequence[int], codes_r: Sequence[int]) -> dict:
     """Inside one headset: fraction of frames where L and R read different codes.

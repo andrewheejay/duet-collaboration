@@ -287,7 +287,18 @@ class Processor:
                 key = self.q.get(timeout=0.5)
             except queue.Empty:
                 continue
+            self._run_safely(key)
+
+    def _run_safely(self, key: str) -> None:
+        """The one place jobs are executed by the worker: nothing a job does may
+        kill the worker thread (that would leave every later job queued forever)."""
+        try:
             self._run(key)
+        except Exception as e:  # never let the worker die
+            traceback.print_exc()
+            j = self.jobs.get(key)
+            if j is not None:
+                j.update(state="error", message=f"{type(e).__name__}: {e}")
 
     def _run(self, key: str) -> None:
         with self._lock:
@@ -329,7 +340,15 @@ class Processor:
         with self._lock:
             keys = [k for k, w in self.jobs.items() if w["state"] == "waiting" and set(w["serials"]) & set(serials)]
         for k in keys:
-            self.enqueue(k)
+            try:
+                self.enqueue(k)
+            except (KeyError, ValueError) as e:
+                # Its files left the inbox or are incomplete again: that job is
+                # over, but it must not abort the job that just finished.
+                with self._lock:
+                    j = self.jobs.get(k)
+                    if j is not None:
+                        j.update(state="error", message=f"could not retry after calibration: {e}")
 
     def run_now(self, key: str) -> dict:
         """Process synchronously (used by tests and the CLI)."""
@@ -337,9 +356,10 @@ class Processor:
         self.enqueue(key)
         while True:  # also runs any waiting checks this one unblocks
             try:
-                self._run(self.q.get_nowait())
+                k = self.q.get_nowait()
             except queue.Empty:
                 return self.jobs[key]
+            self._run_safely(k)
 
     def start(self) -> None:
         """Start the worker and the watcher. The watcher always rescans (so the

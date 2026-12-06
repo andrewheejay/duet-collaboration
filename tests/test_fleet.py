@@ -303,9 +303,12 @@ def test_stale_incomplete_session_is_stalled_not_pending_forever(tmp_path):
                         "files": {"HB-1": {"L": str(clip)}}}
     settings = app.store.settings()
     assert app.pending_for("HB-1", [sess(at(0))], "", settings)[0]["state"] == "incomplete"
-    assert app.pending_for("HB-1", [sess(at(0))], at(5), settings)[0]["state"] == "stalled"   # older than last report
+    # Recently touched: in flight even though a newer report exists (waiting on the partner's clip).
+    assert app.pending_for("HB-1", [sess(at(0))], at(5), settings)[0]["state"] == "incomplete"
     os.utime(clip, (0, 0))                                     # untouched for decades
+    assert app.pending_for("HB-1", [sess(at(9))], at(5), settings)[0]["state"] == "stalled"   # newer than last report
     assert app.pending_for("HB-1", [sess(at(0))], "", settings)[0]["state"] == "stalled"
+    assert app.pending_for("HB-1", [sess(at(0))], at(5), settings) == []                      # abandoned + superseded
 
 
 def test_settings_schema_rejects_bad_values_and_server_keeps_serving(tmp_path):
@@ -364,7 +367,9 @@ def test_stray_files_in_store_folders_are_skipped(tmp_path):
         (tmp_path / "headsets" / ".DS_Store").write_text("x")
         (tmp_path / "headsets" / "bad name").mkdir()
         assert store.serials() == ["HB-1"]
-        assert [r["_meta"]["id"] for r in store.reports("HB-1")] == ["c1"]
+        # Non-reports are ignored, but unreadable *.json files are kept as fail-closed placeholders.
+        assert [r["_meta"]["id"] for r in store.reports("HB-1") if r["_meta"]["kind"] != "unreadable"] == ["c1"]
+        assert sorted(r["_meta"]["id"] for r in store.reports("HB-1") if r["_meta"]["kind"] == "unreadable") == ["broken", "junk"]
         assert [(p["a"], p["b"], len(p["syncs"])) for p in store.pairs()] == [("HB-1", "HB-2", 1)]
         state = json.load(urllib.request.urlopen(base + "/api/state"))
         assert [h["serial"] for h in state["headsets"]] == ["HB-1"]
@@ -405,3 +410,94 @@ def test_state_survives_a_headset_with_uploads_but_no_reports(tmp_path):
     assert hs["HB-9"]["baseline_mm"] is None
     assert hs["HB-9"]["status"]["code"] == "uncalibrated"
     assert hs["HB-9"]["worker"]["tone"] in ("busy", "stop")
+
+
+# ---- review-fix regressions ------------------------------------------------
+def test_unreadable_report_fails_closed_never_certifies(tmp_path):
+    store = Store(tmp_path)
+    d = store.headset_dir("HB-1")
+    for r in (calib(0), check(1), check(9)):
+        store.save_report(d, r["_meta"]["id"], r)
+    assert [w["status"] for w in windows(store.reports("HB-1"), NOW)][:2] == ["certified", "certified"]
+    (d / "20261201_check_bad.json").write_text("{not json")
+    (d / ".DS_Store").write_text("junk")
+    (d / "._shadow.json").write_text("junk")
+    (d / "notes.txt").write_text("hi")
+    reps = store.reports("HB-1")
+    ws = windows(reps, NOW)
+    assert "certified" not in [w["status"] for w in ws]
+    assert any("20261201_check_bad.json" in w["reason"] for w in ws if w["status"] == "unverified")
+    assert certificate("HB-1", reps, NOW)["summary_hours"]["certified"] == 0
+    st = headset_status(reps, 14, NOW)
+    assert any("20261201_check_bad.json" in x for x in st["warnings"])
+    # An unreadable sync report in a pair folder counts against both headsets.
+    (d / "20261201_check_bad.json").unlink()
+    pd = store.pair_dir("HB-1", "HB-2")
+    pd.mkdir(parents=True)
+    (pd / "20261201_sync_x.json").write_text("[1]")
+    assert "certified" not in [w["status"] for w in windows(store.reports("HB-1"), NOW)]
+    assert "certified" not in [w["status"] for w in windows(store.reports("HB-2"), NOW)]
+
+
+def test_known_pairs_come_only_from_passing_syncs_and_settings(tmp_path):
+    from duet_calib.fleet import known_pairs
+    store = Store(tmp_path)
+    bad, good = sync(0, 1.0), sync(1, 2.0)
+    bad["passed"] = False
+    store.save_report(store.pair_dir("HB-1", "HB-3"), "s0", dict(bad, a="HB-1", b="HB-3"))
+    store.save_report(store.pair_dir("HB-1", "HB-2"), "s1", good)
+    assert known_pairs(store) == {("HB-1", "HB-2")}
+    store.update_settings({"pairs": [["HB-5", "HB-6"]]})
+    assert known_pairs(store) == {("HB-1", "HB-2"), ("HB-5", "HB-6")}
+
+
+def test_burst_grouping_is_not_trusted_when_time_sources_mix(tmp_path):
+    w = T0.timestamp()
+    _sync_clips(tmp_path, "HB-1", "t", w)
+    _sync_clips(tmp_path, "HB-2", "t", w + 5)
+    for serial in ("HB-3", "HB-4"):             # no sidecar: file mtime, a different clock domain
+        (tmp_path / f"{serial}_sync_t_L.mp4").write_bytes(b"x")
+    (x,) = scan_inbox(tmp_path)
+    assert not x.complete and "own tag" in x.problems[0]
+
+
+def test_ambiguous_hint_with_no_tag_is_not_dash_one(tmp_path):
+    w = T0.timestamp()
+    for i, serial in enumerate(["HB-1", "HB-2", "HB-3", "HB-4"]):
+        (tmp_path / f"{serial}_sync_L.mp4").write_bytes(b"x")
+        (tmp_path / f"{serial}_sync_L.ts.csv").write_text(
+            f"# wall_clock_at_start_ns={int((w + i * 10) * 1e9)}\nframe,t_host_ns\n0,5000000000\n")
+    (x,) = scan_inbox(tmp_path)
+    assert "'-1'" not in x.problems[0] and "'pair-1'" in x.problems[0]
+
+
+def test_every_session_state_has_a_pill_and_the_server_sends_the_table():
+    from duet_calib.fleet import SESSION_STATES
+    assert {"new", "incomplete", "queued", "running", "waiting", "error", "stalled"} <= set(SESSION_STATES)
+    js = (__import__("pathlib").Path(__file__).parent.parent / "duet_calib/web/app.js").read_text()
+    assert "session_states" in js and 'state === "done"' in js
+
+
+def test_cli_drift_reuses_dashboard_logic_and_refuses_bad_reports(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    from duet_calib import cli
+    from duet_calib.jobs import build_sync_report
+    import numpy as np
+
+    def write(name, rep):
+        (tmp_path / name).write_text(json.dumps(rep))
+        return tmp_path / name
+
+    def args(a, b, dt_s=86400.0):
+        return SimpleNamespace(start=a, end=b, start_time_a_s=0.0, end_time_a_s=dt_s, out=tmp_path / "o.json")
+
+    s0, s1 = sync(0, 2500.0), sync(24, 2500.0 + 0.020 * 3600 * 24)
+    assert cli.cmd_drift(args(write("a.json", s0), write("b.json", s1))) == 0
+    assert json.loads((tmp_path / "o.json").read_text())["drift_ppm"] == pytest.approx(20.0)
+    failed = build_sync_report("a", "b", np.arange(10.0), -np.ones(10, int), np.arange(10.0), -np.ones(10, int))
+    assert cli.cmd_drift(args(write("f.json", failed), write("b.json", s1))) == 2
+    assert "cannot compute drift" in capsys.readouterr().out
+    rebooted = sync(48, 9.0, boot_a=-99999.0)
+    assert cli.cmd_drift(args(write("a.json", s0), write("r.json", rebooted))) == 2
+    assert "restarted" in capsys.readouterr().out

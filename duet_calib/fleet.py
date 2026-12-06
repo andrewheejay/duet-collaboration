@@ -55,6 +55,19 @@ NAME_RE = re.compile(
     re.IGNORECASE,
 )
 SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+# Every inbox-session state the backend can emit -> (pill tone, icon, label).
+# "done" is shown from the result (Pass/Fail). The dashboard renders from this
+# table (sent in /api/state), so a new state is added here, once.
+SESSION_STATES = {
+    "new": ("neutral", "dot", "Not processed"),
+    "incomplete": ("neutral", "up", "Uploading"),
+    "queued": ("neutral", "clock", "Queued"),
+    "running": ("neutral", "spin", "Processing"),
+    "waiting": ("neutral", "clock", "Waiting for calibration"),
+    "error": ("critical", "alert", "Could not process"),
+    "stalled": ("critical", "alert", "Upload stalled"),
+}
+
 KIND_ORDER = {"calib": 0, "check": 1, "sync": 2}
 
 
@@ -139,9 +152,10 @@ def _anchor_time(files: dict[str, Path]) -> _dt.datetime | None:
     return None
 
 
-def _clip_time(files: dict[str, Path]) -> float:
+def _clip_time(files: dict[str, Path]) -> tuple[float, str]:
+    """(epoch seconds, where it came from: "sidecar" or "file")."""
     t = _anchor_time(files)
-    return t.timestamp() if t else min(p.stat().st_mtime for p in files.values())
+    return (t.timestamp(), "sidecar") if t else (min(p.stat().st_mtime for p in files.values()), "file")
 
 
 def _split_pairs(by_serial: dict[str, dict[str, Path]], known: set[frozenset]) -> list[list[str]]:
@@ -161,11 +175,13 @@ def _split_pairs(by_serial: dict[str, dict[str, Path]], known: set[frozenset]) -
     if len(rest) == 2 and out:
         out.append(rest)
     elif len(rest) > 2 and len(rest) % 2 == 0:
-        rest.sort(key=lambda s: _clip_time(by_serial[s]))
-        t = [_clip_time(by_serial[s]) for s in rest]
+        clock = {s: _clip_time(by_serial[s]) for s in rest}
+        rest.sort(key=lambda s: clock[s][0])
+        t = [clock[s][0] for s in rest]
         within = max(t[i + 1] - t[i] for i in range(0, len(t), 2))
         cross = min(t[i + 1] - t[i] for i in range(1, len(t) - 1, 2))
-        if cross > 3 * within:
+        same_source = len({src for _, src in clock.values()}) == 1   # sidecar wall time vs file mtime are not comparable
+        if same_source and cross > 3 * within:
             out += [sorted(rest[i:i + 2]) for i in range(0, len(rest), 2)]
         else:
             out.append(sorted(rest))
@@ -217,7 +233,7 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
             elif len(serials) > 2:
                 problems.append(
                     f"sync tag '{t}' is used by {len(serials)} headsets ({', '.join(serials)}) and the pairs cannot be "
-                    f"told apart. Rename each pair's sync clips to their own tag (for example '{tag}-1' and '{tag}-2'), "
+                    f"told apart. Rename each pair's sync clips to their own tag (for example '{tag or 'pair'}-1' and '{tag or 'pair'}-2'), "
                     f"or list the pairs in the 'pairs' setting")
             for s in serials:
                 f = by_serial[s]
@@ -344,6 +360,9 @@ def check_setting(key: str, value):
     return value.strip()[:hi] if kind == "text" else value
 
 
+UNREADABLE = "unreadable"
+
+
 class Store:
     """Everything the dashboard writes lives under one data folder.
 
@@ -419,16 +438,22 @@ class Store:
             return p
 
     def _json_files(self, d: Path) -> list[dict]:
-        """Every readable report in a folder. Stray or corrupt files are skipped
-        with a warning, never allowed to fail the whole response."""
+        """Every report file in a folder. Non-reports (hidden files, other
+        extensions) are ignored. An unreadable ``*.json`` is NOT ignored: it may
+        be a failing check, so it comes back as a placeholder with
+        ``_meta.kind == "unreadable"`` that makes ``windows`` fail closed."""
         out = []
         for p in sorted(d.glob("*.json")):
+            if p.name.startswith("."):
+                continue
             try:
                 r = json.loads(p.read_text())
                 if not isinstance(r, dict) or not isinstance(r.setdefault("_meta", {}), dict):
                     raise ValueError("not a report")
             except (OSError, ValueError) as e:
-                log.warning("skipping %s: %s", p, e)
+                log.warning("unreadable report %s: %s", p, e)
+                out.append({"_meta": {"id": p.stem, "kind": UNREADABLE, "recorded_utc": ""},
+                            "passed": False, UNREADABLE: f"{p.name} ({e})"})
                 continue
             r["_meta"]["id"] = p.stem
             out.append(r)
@@ -445,8 +470,18 @@ class Store:
         if not d.is_dir():
             return []
         out = self._json_files(d)
+        # An unreadable sync report of any pair this headset is in counts against it too.
+        for pd in self._pair_dirs_of(serial):
+            out += [r for r in self._json_files(pd) if r["_meta"].get("kind") == UNREADABLE]
         out.sort(key=lambda r: (r["_meta"].get("recorded_utc", ""), KIND_ORDER.get(r["_meta"].get("kind"), 9)))
         return out
+
+    def _pair_dirs_of(self, serial: str) -> list[Path]:
+        d = self.root / "pairs"
+        if not d.exists():
+            return []
+        return [pd for pd in sorted(d.iterdir())
+                if pd.is_dir() and serial in pd.name.split("__") and pd.name.count("__") == 1]
 
     def report_path(self, serial: str, rid: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", rid):
@@ -463,9 +498,11 @@ class Store:
             if not (pd.is_dir() and sep and SERIAL_RE.match(a) and SERIAL_RE.match(b)):
                 log.warning("skipping %s: not a pair folder", pd)
                 continue
-            syncs = self._json_files(pd)
+            files = self._json_files(pd)
+            syncs = [r for r in files if r["_meta"].get("kind") != UNREADABLE]
             syncs.sort(key=lambda r: r["_meta"].get("recorded_utc", ""))
-            out.append({"a": a, "b": b, "syncs": syncs, "drift": pair_drift(syncs)})
+            out.append({"a": a, "b": b, "syncs": syncs, "drift": pair_drift(syncs),
+                        "unreadable": [r[UNREADABLE] for r in files if r["_meta"].get("kind") == UNREADABLE]})
         return out
 
     def latest_passing_calibration(self, serial: str, before_utc: str | None = None) -> dict | None:
@@ -570,7 +607,16 @@ def windows(reports: list[dict], now: _dt.datetime | None = None) -> list[dict]:
         else:
             w.update(status="certified", reason="passing checks at both ends")
         out.append(w)
+    bad = unreadable_files(reports)
+    if bad:   # fail closed: an unreadable report may have been a failing check
+        for w in out:
+            if w["status"] == "certified":
+                w.update(status="unverified", reason="a report file could not be read: " + "; ".join(bad))
     return out
+
+
+def unreadable_files(reports: list[dict]) -> list[str]:
+    return [r[UNREADABLE] for r in reports if r.get("_meta", {}).get("kind") == UNREADABLE]
 
 
 def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetime | None = None) -> dict:
@@ -591,7 +637,8 @@ def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetim
         if classify(r) != "redo":
             break
         redos.append(r)
-    warnings = []
+    warnings = [f"unreadable report file {f}; its hours cannot be certified until it is fixed"
+                for f in unreadable_files(reports)]
     if good_cal and not good_cal[-1]["_meta"].get("measured_square_mm"):
         warnings.append("calibrated with the nominal square size; measure the printed board with calipers")
     latest = attempts[-1] if attempts else None
@@ -698,12 +745,13 @@ def certificate(serial: str, reports: list[dict], now: _dt.datetime | None = Non
 
 
 def known_pairs(store: Store) -> set[tuple[str, str]]:
-    """Headset pairs the dashboard already knows: those with a sync on file
-    plus the ``pairs`` setting. Used to split sync clips that share a tag."""
+    """Headset pairs the dashboard can trust: those with a PASSING sync on file
+    plus the ``pairs`` setting. A failed sync proves nothing (it may be the
+    wrongly grouped clips themselves), so it never teaches the grouping."""
     out = set()
-    d = store.root / "pairs"
-    if d.exists():
-        out |= {tuple(p.name.split("__")) for p in d.iterdir() if p.is_dir() and p.name.count("__") == 1}
+    for p in store.pairs():
+        if any(s.get("passed") for s in p["syncs"]):
+            out.add((p["a"], p["b"]))
     for p in store.settings().get("pairs") or []:
         if isinstance(p, (list, tuple)) and len(p) == 2:
             out.add((str(p[0]), str(p[1])))
@@ -714,33 +762,45 @@ def _same_boot(s0: dict, s1: dict, dt: float) -> bool:
     """True only if both headsets of the pair kept the same boot-relative host
     clock between the two syncs (see ``boot_offset_s``). The host-minus-wall
     value may wander a little as the two clocks drift, so allow 5 s plus 100 ppm."""
-    for serial in (s0.get("a"), s0.get("b")):
-        v0 = (s0["_meta"].get("host_minus_wall_s") or {}).get(serial)
-        v1 = (s1["_meta"].get("host_minus_wall_s") or {}).get(serial)
+    h0 = s0.get("_meta", {}).get("host_minus_wall_s") or {}
+    h1 = s1.get("_meta", {}).get("host_minus_wall_s") or {}
+    for role in ("a", "b"):
+        v0, v1 = h0.get(s0.get(role)), h1.get(s1.get(role))
         if v0 is None or v1 is None or abs(v1 - v0) > 5.0 + 1e-4 * dt:
             return False
     return True
 
 
-def pair_drift(syncs: list[dict]) -> list[dict]:
-    """Clock drift between consecutive passing syncs of one pair.
+def drift_between(s0: dict, s1: dict, dt: float) -> dict:
+    """Clock drift of one pair between two sync reports ``dt`` seconds apart
+    (the one implementation; the dashboard and the CLI both use it).
 
-    Offsets are between boot-relative host clocks, so two syncs are only
-    comparable if neither headset restarted in between; otherwise the row has
-    ``drift_ppm`` None and says why."""
-    ok = [s for s in syncs if s.get("passed")]
+    Raises ValueError for reports that cannot give a drift (failed, or measured
+    nothing, or ``dt`` <= 0). Returns ``drift_ppm`` None with a ``reason`` when
+    a headset restarted in between, since boot-relative offsets are not comparable."""
+    for name, r in (("first", s0), ("second", s1)):
+        if not r.get("passed") or not r.get("measured", True) or r.get("offset_ms") is None:
+            why = "; ".join(r.get("reasons") or []) or "it did not pass"
+            raise ValueError(f"the {name} sync report cannot be used for drift: {why}. Redo that sync.")
+    if dt <= 0:
+        raise ValueError("the second sync must come after the first")
+    if _same_boot(s0, s1, dt):
+        return {"drift_ppm": (s1["offset_ms"] - s0["offset_ms"]) / dt * 1000.0, "reason": None,
+                "offset_ms_at_start": s0["offset_ms"],
+                "how_to_use": "offset_ms(t) = offset_ms_at_start + drift_ppm/1000 * (t - start), t in seconds"}
+    return {"drift_ppm": None,
+            "reason": "a headset restarted between these syncs (or a report has no boot information), "
+                      "so their offsets are not comparable"}
+
+
+def pair_drift(syncs: list[dict]) -> list[dict]:
+    """Clock drift between consecutive passing syncs of one pair."""
+    ok = [s for s in syncs if s.get("passed") and s.get("measured", True) and s.get("offset_ms") is not None]
     out = []
     for s0, s1 in zip(ok, ok[1:]):
         dt = (parse_iso(s1["_meta"]["recorded_utc"]) - parse_iso(s0["_meta"]["recorded_utc"])).total_seconds()
         if dt <= 0:
             continue
-        row = {"from": s0["_meta"]["id"], "to": s1["_meta"]["id"], "hours": round(dt / 3600, 2)}
-        if _same_boot(s0, s1, dt):
-            out.append({**row, "drift_ppm": (s1["offset_ms"] - s0["offset_ms"]) / dt * 1000.0, "reason": None,
-                        "offset_ms_at_start": s0["offset_ms"],
-                        "how_to_use": "offset_ms(t) = offset_ms_at_start + drift_ppm/1000 * (t - start), t in seconds"})
-        else:
-            out.append({**row, "drift_ppm": None,
-                        "reason": "a headset restarted between these syncs (or a report has no boot information), "
-                                  "so their offsets are not comparable"})
+        out.append({"from": s0["_meta"]["id"], "to": s1["_meta"]["id"], "hours": round(dt / 3600, 2),
+                    **drift_between(s0, s1, dt)})
     return out

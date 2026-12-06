@@ -31,15 +31,14 @@ const WINDOW_TONE = {
 const KIND_LABEL = { calib: "Full calibration", check: "Drift check", sync: "Pair sync" };
 
 function sessionPill(s) {
-  if (s.state === "running") return pill("neutral", "spin", "Processing");
-  if (s.state === "queued") return pill("neutral", "clock", "Queued");
-  if (s.state === "incomplete") return pill("neutral", "up", "Uploading");
-  if (s.state === "new") return pill("neutral", "dot", "Not processed");
-  if (s.state === "error") return pill("critical", "alert", "Could not process");
-  if (s.state === "stalled") return pill("critical", "alert", "Upload stalled");
-  if (s.result && s.result.passed) return pill("good", "check", "Pass");
-  return pill("critical", "x", "Fail");
+  // The backend sends every state it can emit (fleet.SESSION_STATES); anything
+  // else is shown neutrally with its own name, never as a failure.
+  const known = ((STATE && STATE.session_states) || {})[s.state];
+  if (known) return pill(known[0], known[1], known[2]);
+  if (s.state === "done") return s.result && s.result.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail");
+  return pill("neutral", "dot", s.state || "Unknown");
 }
+const hasMeasurement = (r) => (r.measured !== undefined ? !!r.measured : r.rotation_drift_deg !== undefined);
 
 /* ----------------------------------------------------------------- time */
 function ago(iso) {
@@ -143,7 +142,7 @@ function headsetCard(h) {
     <div class="action">${esc(h.status.action)}</div>
     <dl>
       <dt>Baseline</dt><dd>${h.baseline_mm ? fmt(h.baseline_mm) + " mm" : "–"}</dd>
-      <dt>Last check</dt><dd>${lc ? `${ago(lc._meta.recorded_utc)} · ${lc.passed ? "pass" : "fail"}${lc.rotation_drift_deg !== undefined ? ` · ${fmt(lc.rotation_drift_deg, 3)}°` : ""}` : "none"}</dd>
+      <dt>Last check</dt><dd>${lc ? `${ago(lc._meta.recorded_utc)} · ${lc.passed ? "pass" : "fail"}${hasMeasurement(lc) ? ` · ${fmt(lc.rotation_drift_deg, 3)}°` : ""}` : "none"}</dd>
       <dt>Hours</dt><dd>${hourBits || "–"}</dd>
     </dl>
     ${h.status.warnings.length ? `<div class="small" style="margin-top:10px;color:var(--warning-ink)">${icon("alert").replace("<svg", '<svg style="width:12px;height:12px;vertical-align:-1px"')} ${esc(h.status.warnings[0])}</div>` : ""}
@@ -266,7 +265,7 @@ function chart(points, { limit, unit, digits, title, symmetric }) {
 }
 
 function driftCard(checks) {
-  const scored = checks.filter((c) => c.rotation_drift_deg !== undefined);
+  const scored = checks.filter(hasMeasurement);
   const pts = (f) => scored.map((c) => ({
     y: f(c), label: `${when(c._meta.recorded_utc)}${c._meta.tag ? " · " + c._meta.tag : ""}`,
     short: new Date(c._meta.recorded_utc).toLocaleDateString([], { month: "numeric", day: "numeric" }) + (c._meta.tag ? " " + c._meta.tag.slice(0, 8) : ""),
@@ -285,7 +284,7 @@ function checksCard(serial, checks) {
   const rows = [...checks].reverse().map((c) => `<tr>
     <td>${c.passed ? pill("good", "check", "Pass") : c.fix === "redo" ? `<span data-tip="${esc("Board not seen well enough to measure. Not counted against the headset's hours.")}">${pill("neutral", "redo", "Retry")}</span>` : pill("critical", "x", "Fail")}</td>
     <td class="num">${esc(when(c._meta.recorded_utc))}</td><td class="mono small">${esc(c._meta.tag || "")}</td>
-    <td class="num">${c.rotation_drift_deg !== undefined ? fmt(c.rotation_drift_deg, 3) + "°" : "–"}</td>
+    <td class="num">${hasMeasurement(c) ? fmt(c.rotation_drift_deg, 3) + "°" : "–"}</td>
     <td class="num">${c.baseline_mm_now !== undefined ? (c.baseline_mm_now - c.baseline_mm_saved >= 0 ? "+" : "") + fmt(c.baseline_mm_now - c.baseline_mm_saved) + " mm" : "–"}</td>
     <td class="num">${c.cross_err_median_px !== undefined ? fmt(c.cross_err_median_px) + " px" : "–"}</td>
     <td class="num">${c.frames_scored ?? "–"}</td>

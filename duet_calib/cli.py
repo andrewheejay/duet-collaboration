@@ -18,7 +18,7 @@ from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibra
 from .detect import BoardDetector
 from .jobs import build_check_report, build_sync_report
 from .io import PairingStats, iter_frames, iter_stereo
-from .sync import DEFAULT_PERIOD_MS, drift_between_sessions, estimate_offset, lr_consistency, read_codes, write_sync_page
+from .sync import DEFAULT_PERIOD_MS, estimate_offset, lr_consistency, read_codes, write_sync_page
 
 
 def _spec(args) -> BoardSpec:
@@ -129,6 +129,9 @@ def cmd_sync(a):
     ta, ca = _mono_codes(a.a, a.a_sbs, a.a_timestamps, a.a_fps)
     tb, cb = _mono_codes(a.b, a.b_sbs, a.b_timestamps, a.b_fps)
     rep = build_sync_report(str(a.a), str(a.b), ta, ca, tb, cb, coarse=a.coarse_offset_s, period_ms=a.period_ms)
+    from .fleet import boot_offset_s, read_sidecar_anchor
+    anchors = [read_sidecar_anchor(Path(t)) if t else None for t in (a.a_timestamps, a.b_timestamps)]
+    rep["_meta"] = {"host_minus_wall_s": {rep["a"]: boot_offset_s(anchors[0]), rep["b"]: boot_offset_s(anchors[1])}}
     if rep["measured"]:
         print(f"headset B clock = headset A clock {rep['offset_ms']:+.1f} ms  (+/- {rep['std_err_ms']:.1f} ms, "
               f"worst case {rep['bound_ms']:.1f} ms); {rep['n_transitions']} transitions over {rep['span_s']:.1f} s")
@@ -141,13 +144,18 @@ def cmd_sync(a):
 
 
 def cmd_drift(a):
+    from .fleet import drift_between
     s = json.loads(Path(a.start).read_text())
     e = json.loads(Path(a.end).read_text())
-    from .sync import OffsetResult
-    fields = OffsetResult.__dataclass_fields__
-    rs = OffsetResult(**{k: s[k] for k in fields})
-    re_ = OffsetResult(**{k: e[k] for k in fields})
-    out = drift_between_sessions(rs, a.start_time_a_s, re_, a.end_time_a_s)
+    try:
+        out = drift_between(s, e, a.end_time_a_s - a.start_time_a_s)   # the dashboard's own function
+    except (ValueError, TypeError) as err:
+        print(f"cannot compute drift: {err}")
+        return 2
+    if out["drift_ppm"] is None:
+        print(f"cannot compute drift: {out['reason']}")
+        return 2
+    out.update(start_time_a_s=a.start_time_a_s, offset_ms_per_s=out["drift_ppm"] / 1000.0)
     print(f"clock drift {out['drift_ppm']:+.1f} ppm")
     _write(a.out, out)
     return 0

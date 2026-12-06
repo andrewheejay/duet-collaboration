@@ -1,6 +1,7 @@
 """Job outcomes: a bad capture is a report, a missing prerequisite waits, only real breakage is an error."""
 import datetime as dt
 import json
+import time
 
 import cv2
 import numpy as np
@@ -156,3 +157,39 @@ def test_cli_check_action_comes_from_the_shared_path(tmp_path):
             assert rep["measured"] is False and rep["action"] == ACTIONS["redo"]["check"]
         else:
             assert rep["measured"] is True
+
+
+def test_worker_survives_a_waiting_job_whose_files_left(tmp_path):
+    inbox, p = proc(tmp_path)
+    clip(inbox, "HB-0001_calib_c1", 24, 1, 0.0)
+    clip(inbox, "HB-0001_check_k1", 8, 2, 1.0)
+    clip(inbox, "HB-0002_calib_c2", 24, 3, 0.0)
+    p.scan()
+    assert p.run_now("check:HB-0001:k1")["state"] == "waiting"
+    for f in inbox.glob("HB-0001_check_k1*"):
+        f.unlink()
+    p.scan()
+    p.enqueue("calib:HB-0001:c1")
+    p.enqueue("calib:HB-0002:c2")
+    p.start()
+    try:
+        deadline = time.time() + 120
+        while time.time() < deadline and not all(
+                p.jobs[k]["state"] in ("done", "error") for k in ("calib:HB-0001:c1", "calib:HB-0002:c2")):
+            time.sleep(0.2)
+        # The calibration that unblocked the vanished check still finished, the stale check is an
+        # error (not a hang), and the worker went on to the next job.
+        assert p.jobs["calib:HB-0001:c1"]["state"] == "done"
+        assert p.jobs["check:HB-0001:k1"]["state"] == "error"
+        assert p.jobs["calib:HB-0002:c2"]["state"] == "done"
+    finally:
+        p.stop()
+
+
+def test_worker_loop_survives_an_exploding_job(tmp_path):
+    inbox, p = proc(tmp_path)
+    p.jobs["x"] = {"key": "x", "state": "queued", "serials": []}
+    p.sessions["x"] = object()          # _run will raise AttributeError
+    p._run_safely("x")
+    assert p.jobs["x"]["state"] == "error"
+    p._run_safely("not-a-job")          # KeyError inside _run must not escape either
