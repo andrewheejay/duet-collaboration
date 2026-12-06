@@ -93,3 +93,66 @@ def test_report_action_always_follows_classify(kind, passed, measured, expect):
     assert classify(s.rep) == expect
     a = ACTIONS[expect]
     assert s.rep["action"] == (a[kind] if isinstance(a, dict) else a)
+
+
+# --- one report path for dashboard and CLI ---------------------------------------------
+def test_classify_uses_explicit_measured_flag_and_falls_back_for_old_reports():
+    base = {"passed": False, "_meta": {"kind": "check"}}
+    # New reports: the flag decides, whatever other keys exist.
+    assert classify({**base, "measured": True}) == "swap"
+    assert classify({**base, "measured": False, "rotation_drift_deg": 0.3}) == "redo"
+    # Reports already on disk have no flag: the old key test still applies.
+    assert classify({**base, "rotation_drift_deg": 0.3}) == "swap"
+    assert classify(base) == "redo"
+
+
+def test_quick_check_sets_measured_explicitly(tmp_path):
+    inbox, p = proc(tmp_path)
+    clip(inbox, "HB-0001_calib_c1", 24, 1, 0.0)
+    clip(inbox, "HB-0001_check_k1", 8, 2, 1.0)
+    clip(inbox, "HB-0001_check_k2", 3, 3, 2.0)
+    p.scan()
+    p.run_now("calib:HB-0001:c1")
+    good = json.loads((p.store.root / p.run_now("check:HB-0001:k1")["report"]).read_text())
+    blind = json.loads((p.store.root / p.run_now("check:HB-0001:k2")["report"]).read_text())
+    assert good["measured"] is True and blind["measured"] is False
+    assert "rotation_drift_deg" not in blind
+
+
+def test_cli_sync_without_the_screen_is_a_failed_redo_report(tmp_path, capsys):
+    from duet_calib.cli import main
+    inbox, _ = proc(tmp_path)
+    blank_sync(inbox, "HB-0001")
+    blank_sync(inbox, "HB-0002")
+    out = tmp_path / "sync.json"
+    rc = main(["sync", "--a", str(inbox / "HB-0001_sync_s1_L.mp4"), "--a-timestamps", str(inbox / "HB-0001_sync_s1_L.ts.csv"),
+               "--b", str(inbox / "HB-0002_sync_s1_L.mp4"), "--b-timestamps", str(inbox / "HB-0002_sync_s1_L.ts.csv"),
+               "--out", str(out)])
+    rep = json.loads(out.read_text())
+    assert rc == 2 and rep["passed"] is False and rep["measured"] is False
+    assert rep["action"] == ACTIONS["redo"]["sync"]
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_cli_check_action_comes_from_the_shared_path(tmp_path):
+    from duet_calib.cli import main
+    inbox, p = proc(tmp_path)
+    clip(inbox, "HB-0001_calib_c1", 24, 1, 0.0)
+    p.scan()
+    job = p.run_now("calib:HB-0001:c1")
+    calib = p.store.root / job["report"]
+    for name, n, seed in (("k1", 3, 2), ("k2", 8, 3)):
+        clip(inbox, f"HB-0001_check_{name}", n, seed, 1.0)
+        ls = sorted(inbox.glob(f"HB-0001_check_{name}_L.*"))
+        rs = sorted(inbox.glob(f"HB-0001_check_{name}_R.*"))
+        out = tmp_path / f"{name}.json"
+        args = ["check", "--calib", str(calib), "--out", str(out)]
+        for flag, files in (("--left", ls), ("--right", rs)):
+            args += [flag, str(next(x for x in files if x.suffix == ".mp4"))]
+            args += [flag + "-timestamps", str(next(x for x in files if x.suffix == ".csv"))]
+        main(args)
+        rep = json.loads(out.read_text())
+        if n == 3:
+            assert rep["measured"] is False and rep["action"] == ACTIONS["redo"]["check"]
+        else:
+            assert rep["measured"] is True

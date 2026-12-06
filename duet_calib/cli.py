@@ -15,8 +15,8 @@ import numpy as np
 
 from .board import BoardSpec, write_printable
 from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
-from .check import CheckThresholds, quick_check
 from .detect import BoardDetector
+from .jobs import build_check_report, build_sync_report
 from .io import PairingStats, iter_frames, iter_stereo
 from .sync import DEFAULT_PERIOD_MS, drift_between_sessions, estimate_offset, lr_consistency, read_codes, write_sync_page
 
@@ -108,9 +108,9 @@ def cmd_check(a):
     det = BoardDetector(spec)
     stats = PairingStats()
     views, size, _, _ = collect_views(iter_stereo(**_stereo_src(a, stats), step=a.step), det)
-    rep = quick_check(cal, views, size, CheckThresholds())
-    rep["pairing"] = _pairing_note(stats)
-    if "rotation_drift_deg" in rep:
+    _pairing_note(stats)
+    rep = build_check_report(cal, views, size, stats, serial=cal.get("serial"))
+    if rep.get("measured"):
         print(f"rotation drift {rep['rotation_drift_deg']:.3f} deg, baseline {rep['baseline_mm_saved']:.2f} -> "
               f"{rep['baseline_mm_now']:.2f} mm, cross error {rep['cross_err_median_px']:.2f} px")
     print(("PASS. " if rep["passed"] else "FAIL. ") + rep.get("action", "") + (" " + "; ".join(rep["reasons"]) if rep["reasons"] else ""))
@@ -128,18 +128,16 @@ def _mono_codes(video, sbs_flag, ts, fps):
 def cmd_sync(a):
     ta, ca = _mono_codes(a.a, a.a_sbs, a.a_timestamps, a.a_fps)
     tb, cb = _mono_codes(a.b, a.b_sbs, a.b_timestamps, a.b_fps)
-    r = estimate_offset(ta, ca, tb, cb, period_ms=a.period_ms, coarse_offset_s=a.coarse_offset_s)
-    print(f"headset B clock = headset A clock {r.offset_ms:+.1f} ms  (+/- {r.std_err_ms:.1f} ms, worst case {r.bound_ms:.1f} ms); "
-          f"{r.n_transitions} transitions over {r.span_s:.1f} s")
-    for n in r.notes:
+    rep = build_sync_report(str(a.a), str(a.b), ta, ca, tb, cb, coarse=a.coarse_offset_s, period_ms=a.period_ms)
+    if rep["measured"]:
+        print(f"headset B clock = headset A clock {rep['offset_ms']:+.1f} ms  (+/- {rep['std_err_ms']:.1f} ms, "
+              f"worst case {rep['bound_ms']:.1f} ms); {rep['n_transitions']} transitions over {rep['span_s']:.1f} s")
+    for n in rep.get("notes", []):
         print("note:", n)
-    rep = {"schema": "duet.headset_sync/1", "a": str(a.a), "b": str(a.b), **r.to_dict(),
-           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
-           "how_to_use": "t_B = t_A + offset_ms / 1000"}
-    ok = r.n_transitions >= 30 and r.span_s >= 5
-    rep["passed"] = ok
+    if not rep["passed"]:
+        print("FAIL. " + rep["action"] + " " + "; ".join(rep["reasons"]))
     _write(a.out, rep)
-    return 0 if ok else 2
+    return 0 if rep["passed"] else 2
 
 
 def cmd_drift(a):

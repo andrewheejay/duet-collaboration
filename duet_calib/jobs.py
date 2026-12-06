@@ -28,7 +28,7 @@ from .sync import estimate_offset, read_codes
 # What can happen to a session. Every runner must end in exactly one of these:
 #
 #   report, engine measured, passed or failed -> a report (classify() says who acts)
-#   report, capture had too little to measure -> a failed report (classify() says "redo");
+#   report, capture had too little to measure -> a failed report with measured=False (classify() says "redo");
 #                                                never an exception, the worker must see "do it again"
 #   NotReady   a prerequisite is missing      -> job "waiting", nothing written to the ledger,
 #                                                retried when the prerequisite arrives
@@ -50,12 +50,56 @@ ACTIONS = {
 }
 
 
+def stamp_action(rep: dict, kind: str) -> dict:
+    """Set rep["action"] from classify(). The only place action text is chosen,
+    for the dashboard and the CLI alike. ``kind`` is used when the report has no _meta yet."""
+    c = classify({**rep, "_meta": {**rep.get("_meta", {}), "kind": kind}})
+    a = ACTIONS[c]
+    rep["action"] = a[kind] if isinstance(a, dict) else a
+    return rep
+
+
 def _file_report(path_dir: Path, rid: str, rep: dict, store: Store) -> Path:
     """Stamp the action from classify() and save. Every runner saves through here."""
-    c = classify(rep)
-    a = ACTIONS[c]
-    rep["action"] = a[rep["_meta"]["kind"]] if isinstance(a, dict) else a
+    stamp_action(rep, rep["_meta"]["kind"])
     return store.save_report(path_dir, rid, rep)
+
+
+def build_check_report(cal: dict, views, size, stats: PairingStats, serial=None) -> dict:
+    """The check report from detected views. Pure: no Session or Store, so the
+    dashboard and the CLI produce identical reports."""
+    th = CheckThresholds()
+    rep = quick_check(cal, views, size, th)
+    rep["thresholds"] = dict(th.__dict__)
+    if serial is not None:
+        rep["serial"] = serial
+    rep["pairing"] = _pairing(stats)
+    return stamp_action(rep, "check")
+
+
+def build_sync_report(a: str, b: str, ta, ca, tb, cb, coarse: float = 0.0, notes: list | None = None,
+                      period_ms: float | None = None) -> dict:
+    """The sync report from decoded sync codes. Pure, shared by the dashboard and the CLI.
+    Recordings with no usable codes give a failed report ("redo"), never an exception."""
+    notes = list(notes or [])
+    rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, "coarse_offset_s": coarse,
+           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
+           "how_to_use": "t_B = t_A + offset_ms / 1000 (host clocks)"}
+    kw = {} if period_ms is None else {"period_ms": period_ms}
+    try:
+        r = estimate_offset(ta, ca, tb, cb, coarse_offset_s=coarse, **kw)
+    except ValueError as e:
+        # estimate_offset only raises this when the recordings hold no usable sync codes
+        # (the screen was never in view). That is a bad capture, not a processing error.
+        rep.update(passed=False, measured=False, n_transitions=0, notes=notes,
+                   reasons=["the sync screen was not seen clearly in one or both recordings: " + str(e)])
+    else:
+        rep.update(r.to_dict())
+        rep["notes"] = list(rep.get("notes", [])) + notes
+        rep["measured"] = True
+        rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
+        rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
+    return stamp_action(rep, "sync")
 
 
 def _frame_count(path: str) -> int:
@@ -127,11 +171,7 @@ def run_check(session: Session, store: Store, settings: dict, progress) -> Path:
                                       progress=lambda k, n: progress(f"finding the board: frame {k + 1} of ~{total}, "
                                                                      f"{n} usable views", (k + 1) / total * 0.9))
     progress("comparing against the saved calibration", 0.95)
-    th = CheckThresholds()
-    rep = quick_check(cal, views, size, th)
-    rep["thresholds"] = dict(th.__dict__)
-    rep["serial"] = serial
-    rep["pairing"] = _pairing(stats)
+    rep = build_check_report(cal, views, size, stats, serial=serial)
     rep["_meta"] = _meta(session, calibration_id=cal_id)
     return _file_report(store.headset_dir(serial), report_id("check", session.recorded_utc, session.tag), rep, store)
 
@@ -166,21 +206,7 @@ def run_sync(session: Session, store: Store, settings: dict, progress) -> Path:
     else:
         notes.append("no wall-clock anchors in the sidecars; assumed the two headset clocks agree to within 35 s")
     progress("matching code changes between the two headsets", 0.95)
-    rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, "coarse_offset_s": coarse,
-           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
-           "how_to_use": "t_B = t_A + offset_ms / 1000 (host clocks)"}
-    try:
-        r = estimate_offset(ta, ca, tb, cb, coarse_offset_s=coarse)
-    except ValueError as e:
-        # estimate_offset only raises this when the recordings hold no usable sync codes
-        # (the screen was never in view). That is a bad capture, not a processing error.
-        rep.update(passed=False, n_transitions=0, notes=notes,
-                   reasons=["the sync screen was not seen clearly in one or both recordings: " + str(e)])
-    else:
-        rep.update(r.to_dict())
-        rep["notes"] = list(rep.get("notes", [])) + notes
-        rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
-        rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
+    rep = build_sync_report(a, b, ta, ca, tb, cb, coarse=coarse, notes=notes)
     rep["_meta"] = _meta(session, host_minus_wall_s={a: boot_offset_s(anc_a), b: boot_offset_s(anc_b)})
     return _file_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep, store)
 

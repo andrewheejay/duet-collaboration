@@ -493,6 +493,15 @@ REDO_BOARD = ("The cameras barely saw the board. Hold it 25 to 55 cm from your f
 REDO_SYNC = "Both of you look at the sync screen together for 10 seconds, close enough to fill your view."
 
 
+def was_measured(r: dict) -> bool:
+    """Did the engine actually measure something? Reports carry an explicit
+    ``measured`` flag. Reports written before the flag existed are told apart
+    by the one key only a real measurement has."""
+    if "measured" in r:
+        return bool(r["measured"])
+    return "rotation_drift_deg" in r
+
+
 def classify(r: dict) -> str:
     """Who has to act on this report?
 
@@ -509,7 +518,7 @@ def classify(r: dict) -> str:
         return "ok"
     kind = r.get("_meta", {}).get("kind")
     if kind == "check":
-        return "swap" if "rotation_drift_deg" in r else "redo"
+        return "swap" if was_measured(r) else "redo"
     if kind == "sync":
         return "redo"
     return "supervisor"

@@ -58,7 +58,8 @@ def quick_check(calib: dict, views: list[View], size, thresholds: CheckThreshold
 
     reasons = []
     if len(per_frame) < th.min_views:
-        return {"passed": False, "reasons": [f"board seen clearly in only {len(per_frame)} frames; need {th.min_views}"],
+        return {"passed": False, "measured": False,
+                "reasons": [f"board seen clearly in only {len(per_frame)} frames; need {th.min_views}"],
                 "frames": per_frame}
 
     # Re-estimate extrinsics on this clip with intrinsics fixed. Much more
@@ -95,7 +96,7 @@ def quick_check(calib: dict, views: list[View], size, thresholds: CheckThreshold
         "calibration_created_utc": calib.get("created_utc"),
         "checked_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "passed": not reasons,
-        "action": "OK to record" if not reasons else "Recalibrate this headset before recording",
+        "measured": True,
         "reasons": reasons,
         "rotation_drift_deg": rot_drift,
         "baseline_mm_saved": base0,
