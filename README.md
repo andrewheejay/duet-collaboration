@@ -34,11 +34,12 @@ Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, 
 | Blue, **Checking…** | an upload is being processed |
 | Amber, **Do the board check again** | the cameras barely saw the board, so nothing was measured |
 | Amber, **Do the sync again** / **Do the board check** | sync failed, or a check is due |
-| Red, **Don't use**: take a spare, give this one to *supervisor* | the cameras moved, calibration failed, two retries failed, or the headset was never calibrated |
+| Red, **Don't use**: take a spare, give this one to *supervisor* | the cameras moved, calibration failed, two retries failed, the headset was never calibrated, or one of its report files is unreadable |
+| Red, **Upload problem**: dock it again | an upload stopped arriving for over 10 minutes, or could not be processed |
 
 Failures are split by who fixes them. A check that never saw the board is a **retry**: the worker redoes it, and it does not mark any hours as affected, because it measured nothing. A check that measured movement means **swap**: the headset leaves the floor for recalibration. After two retries in a row, the screen tells the worker to get the supervisor. Set the supervisor's name in Setup.
 
-**Upload names.** `<SERIAL>_<calib|check|sync>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores. Two headsets whose sync clips share a tag are treated as a pair. If two pairs use the same tag, the dashboard separates them using pairs it has synced before and the `pairs` setting (`[["HB-0041", "HB-0042"], ...]`), then by recording time; if it still cannot tell, the inbox says which tag is ambiguous. The fix is to give each pair its own tag (`d2start-1`, `d2start-2`) on every clip of that pair. Sync offsets are only compared (for clock drift) between syncs in the same boot of both headsets; after a restart the Pairs page shows no drift until two syncs exist in the new boot.
+**Upload names.** `<SERIAL>_<calib|check|sync>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores. Two headsets whose sync clips share a tag are treated as a pair. If two pairs use the same tag, the dashboard separates them using pairs with a passing sync and the `pairs` setting (`[["HB-0041", "HB-0042"], ...]`), then by recording time; if it still cannot tell, the inbox says which tag is ambiguous. The fix is to give each pair its own tag (`d2start-1`, `d2start-2`) on every clip of that pair. Sync offsets are only compared (for clock drift) between syncs in the same boot of both headsets; after a restart the Pairs page shows no drift until two syncs exist in the new boot.
 
 **Purchasability.** Every passing check or calibration is a point where the headset is known to be good. The time between two consecutive points is a window:
 
@@ -67,7 +68,7 @@ python -m pytest -q       # 25 tests (engine ground truth + dashboard), about 1 
 |---|---|---|---|
 | At the factory, and after any drop or failed check | Full calibration, six guided board poses, then dock | 2 min | `duetcal calibrate` |
 | Every shift start and end, per pair | Sync screen 10 s, board in front of each headset 20 s, dock both | 2 min | `duetcal sync` + `duetcal check` |
-| End of shift | Clock drift from the start and end syncs | instant | `duetcal drift` |
+| End of shift | Clock drift from the start and end syncs | instant | `duetcal drift`  (both syncs must pass and come from the same boot of both headsets; syncs made without `--*-timestamps` are refused) |
 | Once per new hardware batch | Confirm L/R cameras fire together | 10 s | `duetcal lr-sync` |
 
 The headsets record to microSD with no live preview, and the charging dock uploads over Ethernet. So every check is record first, dock, then result (about a minute, because the short start clips upload before the long ones).

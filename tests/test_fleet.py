@@ -369,7 +369,8 @@ def test_stray_files_in_store_folders_are_skipped(tmp_path):
         assert store.serials() == ["HB-1"]
         # Non-reports are ignored, but unreadable *.json files are kept as fail-closed placeholders.
         assert [r["_meta"]["id"] for r in store.reports("HB-1") if r["_meta"]["kind"] != "unreadable"] == ["c1"]
-        assert sorted(r["_meta"]["id"] for r in store.reports("HB-1") if r["_meta"]["kind"] == "unreadable") == ["broken", "junk"]
+        assert [r["_meta"]["id"] for r in store.reports("HB-1") if r["_meta"]["kind"] == "unreadable"] == ["junk"]
+        assert store.pairs()[0]["unreadable"] and "broken.json" in store.pairs()[0]["unreadable"][0]
         assert [(p["a"], p["b"], len(p["syncs"])) for p in store.pairs()] == [("HB-1", "HB-2", 1)]
         state = json.load(urllib.request.urlopen(base + "/api/state"))
         assert [h["serial"] for h in state["headsets"]] == ["HB-1"]
@@ -430,13 +431,16 @@ def test_unreadable_report_fails_closed_never_certifies(tmp_path):
     assert certificate("HB-1", reps, NOW)["summary_hours"]["certified"] == 0
     st = headset_status(reps, 14, NOW)
     assert any("20261201_check_bad.json" in x for x in st["warnings"])
-    # An unreadable sync report in a pair folder counts against both headsets.
+    # The floor fails closed too: the unreadable file may be the check that failed.
+    assert st["fix"] == "supervisor"
+    assert worker_state(st, [], None, "Sam")["tone"] == "stop"
+    # An unreadable sync is not window evidence: flagged on the pair, hours untouched.
     (d / "20261201_check_bad.json").unlink()
     pd = store.pair_dir("HB-1", "HB-2")
     pd.mkdir(parents=True)
     (pd / "20261201_sync_x.json").write_text("[1]")
-    assert "certified" not in [w["status"] for w in windows(store.reports("HB-1"), NOW)]
-    assert "certified" not in [w["status"] for w in windows(store.reports("HB-2"), NOW)]
+    assert windows(store.reports("HB-1"), NOW)[0]["status"] == "certified"
+    assert store.pairs()[0]["unreadable"]
 
 
 def test_known_pairs_come_only_from_passing_syncs_and_settings(tmp_path):

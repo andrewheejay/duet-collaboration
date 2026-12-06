@@ -469,19 +469,11 @@ class Store:
         d = self.headset_dir(serial)
         if not d.is_dir():
             return []
+        # Only calibrations and checks are window evidence; an unreadable sync is
+        # reported on the Pairs page (Store.pairs) instead of voiding this headset's hours.
         out = self._json_files(d)
-        # An unreadable sync report of any pair this headset is in counts against it too.
-        for pd in self._pair_dirs_of(serial):
-            out += [r for r in self._json_files(pd) if r["_meta"].get("kind") == UNREADABLE]
         out.sort(key=lambda r: (r["_meta"].get("recorded_utc", ""), KIND_ORDER.get(r["_meta"].get("kind"), 9)))
         return out
-
-    def _pair_dirs_of(self, serial: str) -> list[Path]:
-        d = self.root / "pairs"
-        if not d.exists():
-            return []
-        return [pd for pd in sorted(d.iterdir())
-                if pd.is_dir() and serial in pd.name.split("__") and pd.name.count("__") == 1]
 
     def report_path(self, serial: str, rid: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", rid):
@@ -501,7 +493,12 @@ class Store:
             files = self._json_files(pd)
             syncs = [r for r in files if r["_meta"].get("kind") != UNREADABLE]
             syncs.sort(key=lambda r: r["_meta"].get("recorded_utc", ""))
-            out.append({"a": a, "b": b, "syncs": syncs, "drift": pair_drift(syncs),
+            try:
+                drift = pair_drift(syncs)
+            except Exception as e:   # one malformed report must not hide every pair
+                log.warning("cannot compute drift for %s: %s", pd.name, e)
+                drift = []
+            out.append({"a": a, "b": b, "syncs": syncs, "drift": drift,
                         "unreadable": [r[UNREADABLE] for r in files if r["_meta"].get("kind") == UNREADABLE]})
         return out
 
@@ -672,6 +669,10 @@ def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetim
             st = ("due", "Check due", "redo", f"Last good check was {age_h:.0f} h ago; run the 20 s board check")
         else:
             st = ("ready", "Ready", "ok", "OK to record")
+    if unreadable_files(reports) and st[2] not in ("swap", "supervisor"):
+        # Fail closed on the floor too: the unreadable file may be the check that failed.
+        st = ("recalibrate", "Report unreadable", "supervisor",
+              "A report file could not be read; a supervisor must fix or replace it before this headset records")
     code, label, fix, action = st
     return {"code": code, "label": label, "fix": fix, "action": action, "warnings": warnings,
             "redo_attempts": len(redos),
