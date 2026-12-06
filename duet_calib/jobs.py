@@ -19,13 +19,42 @@ from .board import BoardSpec
 from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
 from .check import CheckThresholds, quick_check
 from .detect import BoardDetector
-from .fleet import Session, Store, iso, read_sidecar_anchor, report_id, scan_inbox, utcnow
+from .fleet import Session, Store, classify, iso, read_sidecar_anchor, report_id, scan_inbox, utcnow
 from .io import PairingStats, iter_frames, iter_stereo
 from .sync import estimate_offset, read_codes
 
 
+# What can happen to a session. Every runner must end in exactly one of these:
+#
+#   report, engine measured, passed or failed -> a report (classify() says who acts)
+#   report, capture had too little to measure -> a failed report (classify() says "redo");
+#                                                never an exception, the worker must see "do it again"
+#   NotReady   a prerequisite is missing      -> job "waiting", nothing written to the ledger,
+#                                                retried when the prerequisite arrives
+#   JobError / any other exception            -> job "error": the files or the code are broken
 class JobError(Exception):
-    """A failure with a message an ops person can act on."""
+    """A genuine processing error (bad file, bad setup) with a message an ops person can act on."""
+
+
+class NotReady(Exception):
+    """A prerequisite is not there yet (e.g. no calibration). Not an error: wait and retry."""
+
+
+# The one place report text for "what now" comes from, so it cannot disagree with classify().
+ACTIONS = {
+    "ok": "OK to record",
+    "redo": {"check": "Do the 20-second board check again", "sync": "Do the sync again"},
+    "swap": "Recalibrate this headset before recording",
+    "supervisor": "Ask a supervisor or technician",
+}
+
+
+def _file_report(path_dir: Path, rid: str, rep: dict, store: Store) -> Path:
+    """Stamp the action from classify() and save. Every runner saves through here."""
+    c = classify(rep)
+    a = ACTIONS[c]
+    rep["action"] = a[rep["_meta"]["kind"]] if isinstance(a, dict) else a
+    return store.save_report(path_dir, rid, rep)
 
 
 def _frame_count(path: str) -> int:
@@ -77,14 +106,15 @@ def run_calibration(session: Session, store: Store, settings: dict, progress) ->
     data["pairing"] = _pairing(stats)
     data["_meta"] = _meta(session, measured_square_mm=settings.get("measured_square_mm"))
     rid = report_id("calib", session.recorded_utc, session.tag)
-    return store.save_report(store.headset_dir(serial), rid, data)
+    return _file_report(store.headset_dir(serial), rid, data, store)
 
 
 def run_check(session: Session, store: Store, settings: dict, progress) -> Path:
     serial = session.serials[0]
     cal_report = store.latest_passing_calibration(serial, before_utc=session.recorded_utc)
     if cal_report is None:
-        raise JobError(f"{serial} has no passing calibration from before this check. Run a full calibration first.")
+        raise NotReady(f"{serial} has no passing calibration from before this check yet. "
+                       "It runs by itself once the calibration is processed.")
     cal_id = cal_report["_meta"]["id"]
     cal = load_calibration(store.report_path(serial, cal_id))
     spec = BoardSpec.from_dict(cal["board"])
@@ -99,11 +129,10 @@ def run_check(session: Session, store: Store, settings: dict, progress) -> Path:
     th = CheckThresholds()
     rep = quick_check(cal, views, size, th)
     rep["thresholds"] = dict(th.__dict__)
-    rep.setdefault("action", "Recalibrate this headset before recording")
     rep["serial"] = serial
     rep["pairing"] = _pairing(stats)
     rep["_meta"] = _meta(session, calibration_id=cal_id)
-    return store.save_report(store.headset_dir(serial), report_id("check", session.recorded_utc, session.tag), rep)
+    return _file_report(store.headset_dir(serial), report_id("check", session.recorded_utc, session.tag), rep, store)
 
 
 def _codes(f: dict, progress, label: str, frac0: float):
@@ -136,19 +165,23 @@ def run_sync(session: Session, store: Store, settings: dict, progress) -> Path:
     else:
         notes.append("no wall-clock anchors in the sidecars; assumed the two headset clocks agree to within 35 s")
     progress("matching code changes between the two headsets", 0.95)
+    rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, "coarse_offset_s": coarse,
+           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
+           "how_to_use": "t_B = t_A + offset_ms / 1000 (host clocks)"}
     try:
         r = estimate_offset(ta, ca, tb, cb, coarse_offset_s=coarse)
     except ValueError as e:
-        raise JobError(str(e)) from e
-    rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, **r.to_dict(),
-           "coarse_offset_s": coarse,
-           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
-           "how_to_use": "t_B = t_A + offset_ms / 1000 (host clocks)"}
-    rep["notes"] = list(rep.get("notes", [])) + notes
-    rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
-    rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
+        # estimate_offset only raises this when the recordings hold no usable sync codes
+        # (the screen was never in view). That is a bad capture, not a processing error.
+        rep.update(passed=False, n_transitions=0, notes=notes,
+                   reasons=["the sync screen was not seen clearly in one or both recordings: " + str(e)])
+    else:
+        rep.update(r.to_dict())
+        rep["notes"] = list(rep.get("notes", [])) + notes
+        rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
+        rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
     rep["_meta"] = _meta(session)
-    return store.save_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep)
+    return _file_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep, store)
 
 
 RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync}
@@ -176,7 +209,8 @@ class Processor:
 
     def state_of(self, s: Session, ledger: dict) -> str:
         job = self.jobs.get(s.key)
-        if job and job["state"] in ("queued", "running"):
+        if job and (job["state"] in ("queued", "running")
+                    or (job["state"] == "waiting" and job.get("fingerprint") == s.fingerprint)):
             return job["state"]
         e = ledger.get(s.key)
         if e and e.get("fingerprint") == s.fingerprint:
@@ -215,7 +249,7 @@ class Processor:
             if j and j["state"] in ("queued", "running"):
                 return j
             j = {"key": key, "kind": s.kind, "serials": s.serials, "state": "queued", "message": "waiting",
-                 "fraction": 0.0, "queued_utc": iso(utcnow())}
+                 "fingerprint": s.fingerprint, "fraction": 0.0, "queued_utc": iso(utcnow())}
             self.jobs[key] = j
         self.q.put(key)
         return j
@@ -248,6 +282,9 @@ class Processor:
                      passed=bool(rep.get("passed")), report=str(path.relative_to(self.store.root)))
             self.store.mark(key, fingerprint=s.fingerprint, state=state, passed=bool(rep.get("passed")),
                             report=j["report"], processed_utc=iso(utcnow()), error=None)
+        except NotReady as e:
+            # Not an outcome: leave the ledger alone so a restart or a new calibration retries it.
+            j.update(state="waiting", message=str(e), fraction=0.0)
         except JobError as e:
             j.update(state="error", message=str(e))
             self.store.mark(key, fingerprint=s.fingerprint, state="error", error=str(e), processed_utc=iso(utcnow()))
@@ -257,14 +294,25 @@ class Processor:
             j.update(state="error", message=msg)
             self.store.mark(key, fingerprint=s.fingerprint, state="error", error=msg, processed_utc=iso(utcnow()))
         j["finished_utc"] = iso(utcnow())
+        if s.kind == "calib" and j.get("passed"):
+            self._retry_waiting(s.serials)
+
+    def _retry_waiting(self, serials: list[str]) -> None:
+        """A calibration just passed: queue the checks that were waiting for one."""
+        with self._lock:
+            keys = [k for k, w in self.jobs.items() if w["state"] == "waiting" and set(w["serials"]) & set(serials)]
+        for k in keys:
+            self.enqueue(k)
 
     def run_now(self, key: str) -> dict:
         """Process synchronously (used by tests and the CLI)."""
         self.scan()
         self.enqueue(key)
-        self.q.get_nowait()
-        self._run(key)
-        return self.jobs[key]
+        while True:  # also runs any waiting checks this one unblocks
+            try:
+                self._run(self.q.get_nowait())
+            except queue.Empty:
+                return self.jobs[key]
 
     def start(self) -> None:
         """Start the worker and the watcher. The watcher always rescans (so the
