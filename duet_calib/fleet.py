@@ -294,6 +294,7 @@ SETTINGS_SCHEMA = {
     "check_due_hours": ("float", 0.1, 24 * 365, False),
     "auto_process": ("bool", None, None, False),
     "supervisor_name": ("text", None, 40, False),
+    "pairs": ("pairs", None, None, False),
 }
 assert SETTINGS_SCHEMA.keys() == DEFAULT_SETTINGS.keys()
 
@@ -324,6 +325,16 @@ def check_setting(key: str, value):
         if not isinstance(value, bool):
             raise ValueError(f"{label} must be true or false")
         return value
+    if kind == "pairs":
+        if not isinstance(value, list):
+            raise ValueError(f"{label} must be a list of headset pairs")
+        out = []
+        for p in value:
+            if (not isinstance(p, (list, tuple)) or len(p) != 2 or len(set(p)) != 2
+                    or not all(isinstance(x, str) and SERIAL_RE.match(x) for x in p)):
+                raise ValueError(f"each of the {label} must be two different headset serials")
+            out.append(sorted(x.upper() for x in p))
+        return out
     if kind == "enum":
         if value not in lo:
             raise ValueError(f"{label} must be one of {', '.join(lo)}")
