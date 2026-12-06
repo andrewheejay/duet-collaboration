@@ -389,3 +389,19 @@ def test_detail_page_and_kiosk_agree_on_pending(tmp_path):
             assert (summary["worker"]["code"] == "checking") == bool(detail["pending"])
     finally:
         httpd.shutdown()
+
+
+def test_state_survives_a_headset_with_uploads_but_no_reports(tmp_path):
+    """A brand-new headset docks before anyone calibrates it: /api/state must
+    still render, and the kiosk must say don't use (not crash, not spin)."""
+    from duet_calib.server import App
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "HB-9_check_d1_L.mp4").write_bytes(b"x")   # right clip never arrives
+    app = App(tmp_path)
+    app.proc.scan()
+    hs = {h["serial"]: h for h in app.state()["headsets"]}
+    assert hs["HB-9"]["baseline_mm"] is None
+    assert hs["HB-9"]["status"]["code"] == "uncalibrated"
+    assert hs["HB-9"]["worker"]["tone"] in ("busy", "stop")

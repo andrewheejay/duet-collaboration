@@ -90,7 +90,7 @@ class App:
         return {
             "serial": serial, "status": st,
             "worker": worker_state(st, pending, last_sync, settings.get("supervisor_name") or ""),
-            "baseline_mm": (cal.get("stereo") or {}).get("baseline_mm"),
+            "baseline_mm": ((cal or {}).get("stereo") or {}).get("baseline_mm"),
             "last_check": _slim(checks[-1]) if checks else None,
             "n_checks": len(checks), "hours": hours,
         }
