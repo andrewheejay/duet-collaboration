@@ -2,8 +2,8 @@
 
 How it works
 ------------
-A phone or laptop shows a full-screen ArUco marker whose ID counts up every
-``period_ms``. Both workers look at the screen together for about 10 s.
+A phone or laptop shows a full-screen AprilTag (family 36h11, ids 150 to 586,
+see ``tagplan``) whose id counts up every ``period_ms``. Both workers look at the screen together for about 10 s.
 Every camera frame decodes the code it saw. The moment the code changes
 from n-1 to n is a physical event that both headsets observed, so matching
 those change moments across the two recordings gives the clock offset.
@@ -22,20 +22,27 @@ from typing import Iterable, Sequence
 import cv2
 import numpy as np
 
-SYNC_DICT = "DICT_4X4_1000"  # big cells, decodes at distance and in blur
-CODE_MOD = 1000
+from .tagplan import SYNC_IDS
+from .tags import family_dictionary, tag_cells
+
+CODE_MOD = len(SYNC_IDS)  # 437 codes; code n is shown as tag id SYNC_IDS.start + n
 DEFAULT_PERIOD_MS = 70.0  # deliberately not a multiple of 16.67 ms (60 fps)
+
+
+def wrap_s(period_ms: float = DEFAULT_PERIOD_MS) -> float:
+    """How long until the code repeats (30.6 s at 70 ms). A rough guess of the
+    clock offset has to be right to within half of this."""
+    return CODE_MOD * period_ms / 1000.0
 
 
 # --------------------------------------------------------------------------
 # Display page
 # --------------------------------------------------------------------------
-def _marker_bits(dict_name: str = SYNC_DICT) -> list[str]:
-    d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dict_name))
+def _marker_bits() -> list[str]:
+    """The 6 x 6 data bits of every sync tag, row by row ("1" = white)."""
     out = []
-    for i in range(CODE_MOD):
-        img = cv2.aruco.generateImageMarker(d, i, 6)  # 4x4 bits + 1 cell border
-        inner = img[1:5, 1:5]
+    for i in SYNC_IDS:
+        inner = tag_cells(i)[1:7, 1:7]
         out.append("".join("1" if v > 127 else "0" for v in inner.flatten()))
     return out
 
@@ -69,20 +76,20 @@ const c = document.getElementById('c'), ctx = c.getContext('2d');
 let cell = 0, last = -1;
 function size(){
   const s = Math.floor(Math.min(innerWidth, innerHeight) * 0.9);
-  cell = Math.floor(s / 8);          // 4 bits + black border + white quiet zone each side
-  c.width = c.height = cell * 8;
+  cell = Math.floor(s / 10);         // 6 bits + black border + white quiet zone each side
+  c.width = c.height = cell * 10;
   last = -1;
 }
 function draw(n){
   ctx.fillStyle = '#fff'; ctx.fillRect(0,0,c.width,c.height);
-  ctx.fillStyle = '#000'; ctx.fillRect(cell, cell, cell*6, cell*6);
+  ctx.fillStyle = '#000'; ctx.fillRect(cell, cell, cell*8, cell*8);
   const b = BITS[n];
-  for (let i=0;i<16;i++){
-    if (b[i] === '1'){ ctx.fillStyle='#fff'; ctx.fillRect((2+(i%4))*cell, (2+Math.floor(i/4))*cell, cell, cell); }
+  for (let i=0;i<36;i++){
+    if (b[i] === '1'){ ctx.fillStyle='#fff'; ctx.fillRect((2+(i%6))*cell, (2+Math.floor(i/6))*cell, cell, cell); }
   }
 }
 function tick(now){
-  const n = Math.floor(now / PERIOD) % 1000;
+  const n = Math.floor(now / PERIOD) % BITS.length;
   if (n !== last){ draw(n); last = n; }
   requestAnimationFrame(tick);
 }
@@ -98,18 +105,22 @@ if ('wakeLock' in navigator) { navigator.wakeLock.request('screen').catch(()=>{}
 # --------------------------------------------------------------------------
 class CodeReader:
     def __init__(self):
-        d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, SYNC_DICT))
-        params = cv2.aruco.DetectorParameters()
-        self.det = cv2.aruco.ArucoDetector(d, params)
+        self.det = cv2.aruco.ArucoDetector(family_dictionary(), cv2.aruco.DetectorParameters())
 
     def read(self, img: np.ndarray) -> int | None:
         gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self.det.detectMarkers(gray)
-        if ids is None or len(ids) == 0:
+        best, best_area = None, 0.0
+        if ids is None:
             return None
-        # Biggest marker wins (the sync screen should dominate the view).
-        areas = [cv2.contourArea(c.reshape(-1, 2).astype(np.float32)) for c in corners]
-        return int(np.asarray(ids).reshape(-1)[int(np.argmax(areas))])
+        for c, i in zip(corners, np.asarray(ids).reshape(-1)):
+            if int(i) not in SYNC_IDS:
+                continue  # the partner's headband tag or the board in view is not a sync code
+            # Biggest sync tag wins (the sync screen should dominate the view).
+            area = cv2.contourArea(c.reshape(-1, 2).astype(np.float32))
+            if area > best_area:
+                best, best_area = int(i) - SYNC_IDS.start, area
+        return best
 
 
 def read_codes(frames: Iterable[tuple[int, float, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
@@ -127,9 +138,9 @@ def read_codes(frames: Iterable[tuple[int, float, np.ndarray]]) -> tuple[np.ndar
 # Transitions and offset
 # --------------------------------------------------------------------------
 def unwrap_codes(ts: np.ndarray, codes: np.ndarray, period_s: float) -> np.ndarray:
-    """Turn mod-1000 codes into a continuous count; misreads become -1.
+    """Turn codes (which repeat every CODE_MOD) into a continuous count; misreads become -1.
 
-    Every true reading satisfies code ~= t / period + phase (mod 1000) for one
+    Every true reading satisfies code ~= t / period + phase (mod CODE_MOD) for one
     shared phase. We find that phase by voting, so a single misread (even the
     very first frame) cannot derail the rest.
     """
@@ -187,6 +198,7 @@ class OffsetResult:
     span_s: float
     code_shift: int           # how B's code numbering was aligned to A's
     notes: list[str] = field(default_factory=list)
+    n_alignments: int = 1     # how many whole-cycle alignments fit; above 1 the coarse guess decided
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
@@ -202,8 +214,13 @@ def estimate_offset(
     """Estimate clock offset between two recordings of the same sync display.
 
     ``coarse_offset_s`` is a rough guess of t_B - t_A (e.g. from device RTCs).
-    It only resolves the 70 s wrap ambiguity of the code, so it needs to be
-    right to within about +/-35 s.
+    It only resolves the wrap ambiguity of the code (it repeats every
+    ``wrap_s()``, 30.6 s), so it needs to be right to within about +/-15 s.
+
+    The guess only matters when the recordings are long enough to hold the
+    same code twice. Then more than one alignment fits (``n_alignments`` > 1)
+    and the result is only as good as the guess: a caller with no real guess
+    must not trust it. Recordings shorter than one cycle have one alignment.
     """
     period_s = period_ms / 1000.0
     ua = unwrap_codes(ts_a, codes_a, period_s)
@@ -218,12 +235,14 @@ def estimate_offset(
     a_keys = np.array(sorted(tra))
     b_keys = np.array(sorted(trb))
     best = None
+    n_alignments = 0
     k0 = int(round((np.median(a_keys) - np.median(b_keys)) / CODE_MOD))
     for k in range(k0 - 3, k0 + 4):
         shift = k * CODE_MOD
         common = np.intersect1d(a_keys, b_keys + shift)
         if len(common) < 5:
             continue
+        n_alignments += 1
         ta = np.array([tra[c][0] for c in common])
         tb = np.array([trb[c - shift][0] for c in common])
         off = float(np.median(tb - ta))
@@ -286,6 +305,7 @@ def estimate_offset(
         span_s=span,
         code_shift=int(shift),
         notes=notes,
+        n_alignments=n_alignments,
     )
 
 

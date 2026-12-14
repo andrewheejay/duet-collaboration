@@ -22,7 +22,9 @@ from .detect import BoardDetector
 from .fleet import (Session, Store, boot_offset_s, classify, iso, known_pairs, read_sidecar_anchor, report_id,
                     scan_inbox, utcnow)
 from .io import PairingStats, iter_frames, iter_stereo
-from .sync import estimate_offset, read_codes
+from .sync import estimate_offset, read_codes, wrap_s
+from .tagplan import NO_FREE_ID
+from .tags import PoseThresholds, measure_tags, pose_report
 
 
 # What can happen to a session. Every runner must end in exactly one of these:
@@ -44,7 +46,8 @@ class NotReady(Exception):
 # The one place report text for "what now" comes from, so it cannot disagree with classify().
 ACTIONS = {
     "ok": "OK to record",
-    "redo": {"check": "Do the 20-second board check again", "sync": "Do the sync again"},
+    "redo": {"check": "Do the 20-second board check again", "sync": "Do the sync again",
+             "pose": "Look at each other's headsets for 5 seconds again"},
     "swap": "Recalibrate this headset before recording",
     "supervisor": "Ask a supervisor or technician",
 }
@@ -78,9 +81,14 @@ def build_check_report(cal: dict, views, size, stats: PairingStats, serial=None)
 
 
 def build_sync_report(a: str, b: str, ta, ca, tb, cb, coarse: float = 0.0, notes: list | None = None,
-                      period_ms: float | None = None) -> dict:
+                      period_ms: float | None = None, coarse_known: bool = True) -> dict:
     """The sync report from decoded sync codes. Pure, shared by the dashboard and the CLI.
-    Recordings with no usable codes give a failed report ("redo"), never an exception."""
+    Recordings with no usable codes give a failed report ("redo"), never an exception.
+
+    ``coarse_known``: is ``coarse`` a real measurement of the clock difference
+    (wall-clock anchors, or typed by a person)? If it is only an assumed 0 and
+    the clips are long enough for the code to repeat, the offset could be wrong
+    by a whole cycle with nothing to show it, so the report fails instead."""
     notes = list(notes or [])
     rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, "coarse_offset_s": coarse,
            "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
@@ -97,9 +105,26 @@ def build_sync_report(a: str, b: str, ta, ca, tb, cb, coarse: float = 0.0, notes
         rep.update(r.to_dict())
         rep["notes"] = list(rep.get("notes", [])) + notes
         rep["measured"] = True
-        rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
-        rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
+        cycle = wrap_s(**kw)
+        if r.n_alignments > 1 and not coarse_known:
+            rep["passed"] = False
+            rep["reasons"] = [f"the sync clips are longer than one cycle of the code ({cycle:.0f} s) and carry no wall-clock "
+                              f"time, so this offset could be wrong by a whole cycle ({cycle:.1f} s). Record a short sync: "
+                              "look at the sync screen together for 10 s, then stop"]
+        else:
+            if r.n_alignments > 1:
+                rep["notes"].append(f"the clips are longer than one cycle of the code ({cycle:.0f} s); the wall-clock "
+                                    f"times chose between {r.n_alignments} possible offsets {cycle:.1f} s apart")
+            rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
+            rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
     return stamp_action(rep, "sync")
+
+
+def build_pose_report(views: list[dict], size_mm: float, owners: dict | None = None) -> dict:
+    """The pair pose report from located headband tags (see ``tags.pose_report``).
+    Pure, shared by the dashboard and the CLI. A partner's tag that was never in
+    view gives a failed report ("redo"), never an exception."""
+    return stamp_action(pose_report(views, size_mm, PoseThresholds(), owners), "pose")
 
 
 def _frame_count(path: str) -> int:
@@ -197,21 +222,55 @@ def run_sync(session: Session, store: Store, settings: dict, progress) -> Path:
     (tb, cb), tsb = _codes(session.files[b], progress, b, 0.45)
     notes = []
     # Device clocks are usually boot-relative, so turn the wall-clock anchors
-    # into a rough host-clock offset; the sync code only resolves +/-35 s.
+    # into a rough host-clock offset; the sync code only resolves half its wrap (+/-15 s).
     coarse = 0.0
     anc_a = read_sidecar_anchor(Path(tsa)) if tsa else None
     anc_b = read_sidecar_anchor(Path(tsb)) if tsb else None
     if anc_a and anc_b:
         coarse = ((anc_b[1] - anc_b[0]) - (anc_a[1] - anc_a[0])) / 1e9
     else:
-        notes.append("no wall-clock anchors in the sidecars; assumed the two headset clocks agree to within 35 s")
+        notes.append("no wall-clock anchors in the sidecars: only a sync clip shorter than one cycle of the code "
+                     f"({wrap_s():.0f} s) can be trusted")
     progress("matching code changes between the two headsets", 0.95)
-    rep = build_sync_report(a, b, ta, ca, tb, cb, coarse=coarse, notes=notes)
+    rep = build_sync_report(a, b, ta, ca, tb, cb, coarse=coarse, notes=notes, coarse_known=bool(anc_a and anc_b))
     rep["_meta"] = _meta(session, host_minus_wall_s={a: boot_offset_s(anc_a), b: boot_offset_s(anc_b)})
     return _file_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep, store)
 
 
-RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync}
+def run_pose(session: Session, store: Store, settings: dict, progress) -> Path:
+    """Where is each worker's head, seen from the partner's headset? Each headset's
+    clip is searched for the partner's headband tag, using that headset's calibration."""
+    a, b = session.serials
+    cals = {}
+    for s in (a, b):
+        cal_report = store.latest_passing_calibration(s, before_utc=session.recorded_utc)
+        if cal_report is None:
+            raise NotReady(f"{s} has no passing calibration from before this pose check yet. "
+                           "It runs by itself once the calibration is processed.")
+        cals[s] = (cal_report["_meta"]["id"], load_calibration(store.report_path(s, cal_report["_meta"]["id"])))
+    tag_ids = store.tag_ids([a, b])
+    if any(s not in tag_ids for s in (a, b)):
+        raise ValueError(NO_FREE_ID + ", then press Rerun.")
+    size_mm = float(settings["headband_tag_mm"])
+    step = int(settings.get("step") or 3)
+    views = []
+    for k, (me, other) in enumerate(((a, b), (b, a))):
+        f = session.files[me]
+        total = max(_frame_count(f.get("L") or f["SBS"]) // step, 1)
+        stats = PairingStats()
+        m = measure_tags(iter_stereo(**_stereo_kwargs(f), step=step, stats=stats), cals[me][1], size_mm / 1000.0,
+                         progress=lambda j, n, me=me, other=other, k=k, total=total: progress(
+                             f"{me} looking for {other}'s tag: frame {j + 1} of ~{total}, seen in {n}",
+                             (k + min((j + 1) / total, 1.0)) * 0.48))
+        views.append({"serial": me, "sees": other, "expected_tag": tag_ids[other], "measure": m, "pairing": _pairing(stats)})
+    progress("scoring the pose check", 0.97)
+    rep = build_pose_report(views, size_mm, owners={i: s for s, i in tag_ids.items()})
+    rep.update(a=a, b=b)
+    rep["_meta"] = _meta(session, calibration_ids={s: cals[s][0] for s in (a, b)}, tag_ids={s: tag_ids[s] for s in (a, b)})
+    return _file_report(store.pair_dir(a, b), report_id("pose", session.recorded_utc, session.tag), rep, store)
+
+
+RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync, "pose": run_pose}
 
 
 # --------------------------------------------------------------------------
@@ -336,7 +395,7 @@ class Processor:
             self._retry_waiting(s.serials)
 
     def _retry_waiting(self, serials: list[str]) -> None:
-        """A calibration just passed: queue the checks that were waiting for one."""
+        """A calibration just passed: queue the checks and pose checks that were waiting for one."""
         with self._lock:
             keys = [k for k, w in self.jobs.items() if w["state"] == "waiting" and set(w["serials"]) & set(serials)]
         for k in keys:

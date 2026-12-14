@@ -254,6 +254,11 @@ def test_dashboard_end_to_end(tmp_path):
         assert any(w["status"] == "certified" for w in d["windows"])
         pair = state["pairs"][0]
         assert pair["drift"][0]["drift_ppm"] == pytest.approx(20.0, abs=2.0)
+        poses = pair["poses"]                                     # headband tags: 0.90 m apart on day 1, 1.10 m on day 2
+        assert [x["passed"] for x in poses] == [True, True]
+        for x, dist in zip(poses, (0.90, 1.10)):
+            assert len(x["views"]) == 2 and all(abs(v["range_m"] - dist) < 0.02 for v in x["views"].values())
+        assert state["settings"]["headband_tags"]["HB-0041"] == 50 and state["settings"]["headband_tags"]["HB-0042"] == 51
         assert "<title>" in urllib.request.urlopen(base + "/").read().decode()
         assert "Screen not connected" in urllib.request.urlopen(base + "/kiosk").read().decode()
         assert hs["HB-0041"]["worker"]["code"] == "swap"

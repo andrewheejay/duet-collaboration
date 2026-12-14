@@ -10,7 +10,7 @@ API (all JSON)
   GET  /api/reports/<serial>/<id>         one raw report (download)
   POST /api/run        {"key": ...}       process an inbox session now
   POST /api/settings   {...}              change settings
-  GET  /api/assets/board.pdf | sync.html  printable board, phone sync page
+  GET  /api/assets/board.pdf | sync.html | tags.pdf   printable board, phone sync page, headband tags
   GET  /kiosk[?serials=A,B]               full-screen worker view for a dock station
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ import mimetypes
 import os
 import re
 import urllib.parse
+import tempfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +29,7 @@ from pathlib import Path
 from .fleet import (SESSION_STATES, UNREADABLE, Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable, utcnow, windows,
                     worker_state)
 from .jobs import Processor
+from .tagplan import DEFAULT_TAG_MM, NO_FREE_ID
 
 WEB = Path(__file__).parent / "web"
 log = logging.getLogger(__name__)
@@ -76,15 +78,18 @@ class App:
         pairs = self.store.pairs() if pairs is None else pairs
         last_report = _last_report(reps)
         pending = self.pending_for(serial, sessions, last_report, settings)
-        # A failed sync only matters while it is the latest sync and still recent.
-        last_sync = None
-        for p in pairs:
-            if serial in (p["a"], p["b"]) and p["syncs"]:
-                cand = p["syncs"][-1]
-                age_h = (utcnow() - parse_iso(cand["_meta"]["recorded_utc"])).total_seconds() / 3600
-                if age_h <= settings["check_due_hours"] and (last_sync is None or
-                        cand["_meta"]["recorded_utc"] > last_sync["_meta"]["recorded_utc"]):
-                    last_sync = cand
+        # A failed sync (or pose check) only matters while it is the latest one and still recent.
+        def latest(kind):
+            best = None
+            for p in pairs:
+                if serial in (p["a"], p["b"]) and p[kind]:
+                    cand = p[kind][-1]
+                    age_h = (utcnow() - parse_iso(cand["_meta"]["recorded_utc"])).total_seconds() / 3600
+                    if age_h <= settings["check_due_hours"] and (best is None or
+                            cand["_meta"]["recorded_utc"] > best["_meta"]["recorded_utc"]):
+                        best = cand
+            return best
+        last_sync, last_pose = latest("syncs"), latest("poses")
         ws = windows(reps)
         cal = next((r for r in reversed(reps) if r["_meta"]["kind"] == "calib" and r.get("passed")), None)
         checks = [r for r in reps if r["_meta"]["kind"] == "check"]
@@ -93,27 +98,41 @@ class App:
             hours[w["status"]] = hours.get(w["status"], 0) + (parse_iso(w["end"]) - parse_iso(w["start"])).total_seconds() / 3600
         return {
             "serial": serial, "status": st,
-            "worker": worker_state(st, pending, last_sync, settings.get("supervisor_name") or ""),
+            "worker": worker_state(st, pending, last_sync, settings.get("supervisor_name") or "", last_pose),
             "baseline_mm": ((cal or {}).get("stereo") or {}).get("baseline_mm"),
             "last_check": _slim(checks[-1]) if checks else None,
             "n_checks": len(checks), "hours": hours,
         }
 
+    def known_serials(self, sessions: list[dict] | None = None) -> set[str]:
+        """Every headset the dashboard has heard of: reports on file, or clips in the inbox."""
+        serials = set(self.store.serials())
+        for s in self.proc.snapshot() if sessions is None else sessions:
+            serials.update(s["serials"])
+        return serials
+
     def state(self) -> dict:
         sessions = self.proc.snapshot()
         pairs = self.store.pairs()
-        serials = set(self.store.serials())
-        for s in sessions:
-            serials.update(s["serials"])
+        serials = self.known_serials(sessions)
+        tag_problem = None
+        try:
+            ids = self.store.tag_ids(serials)   # a headset seen for the first time gets its headband tag id here
+            without = sorted(s for s in serials if s.upper() not in ids)
+            if without:
+                tag_problem = f"{NO_FREE_ID}. Without a tag id: {', '.join(without)}."
+        except (ValueError, OSError) as e:      # a broken or read-only settings file must not take the dashboard down
+            tag_problem = f"{e}."
         return {
+            "tag_problem": tag_problem,
             "now": iso(utcnow()),
             "inbox": str(self.inbox),
             "settings": self.store.settings(),
             "session_states": SESSION_STATES,
             "headsets": [self.headset_summary(s, sessions, pairs) for s in sorted(serials)],
             "sessions": sessions,
-            "pairs": [{"a": p["a"], "b": p["b"], "syncs": [_slim(s) for s in p["syncs"]], "drift": p["drift"],
-                       "unreadable": p["unreadable"]}
+            "pairs": [{"a": p["a"], "b": p["b"], "syncs": [_slim(s) for s in p["syncs"]],
+                       "poses": [_slim(s) for s in p["poses"]], "drift": p["drift"], "unreadable": p["unreadable"]}
                       for p in pairs],
         }
 
@@ -162,7 +181,7 @@ ROUTES = [
     ("GET", re.compile(rf"^/api/headsets/{SERIAL}$"), "get_headset"),
     ("GET", re.compile(rf"^/api/headsets/{SERIAL}/certificate$"), "get_certificate"),
     ("GET", re.compile(rf"^/api/reports/{SERIAL}/([A-Za-z0-9_-]+)$"), "get_report"),
-    ("GET", re.compile(r"^/api/assets/(board\.pdf|sync\.html)$"), "get_asset"),
+    ("GET", re.compile(r"^/api/assets/(board\.pdf|sync\.html|tags\.pdf)$"), "get_asset"),
     ("POST", re.compile(r"^/api/run$"), "post_run"),
     ("POST", re.compile(r"^/api/settings$"), "post_settings"),
 ]
@@ -253,6 +272,15 @@ def make_handler(app: App):
                 p = write_printable(spec, out / "duet_board.pdf", page="A3")
                 self._send(200, Path(p).read_bytes(), "application/pdf",
                            {"Content-Disposition": 'attachment; filename="duet_board.pdf"'})
+            elif name == "tags.pdf":
+                from .tags import write_tag_sheet
+                tags = app.store.tag_ids(app.known_serials())
+                if not tags:
+                    raise ValueError("no headsets yet: dock a headset (or add it to the tag list) before printing tags")
+                with tempfile.TemporaryDirectory() as tmp:   # each download writes its own file
+                    data = Path(write_tag_sheet(tags, Path(tmp) / "duet_tags.pdf", size_mm=DEFAULT_TAG_MM,
+                                                page="A4")).read_bytes()
+                self._send(200, data, "application/pdf", {"Content-Disposition": 'attachment; filename="duet_tags.pdf"'})
             else:
                 p = write_sync_page(out / "duet_sync.html")
                 self._send(200, Path(p).read_bytes(), "text/html; charset=utf-8",

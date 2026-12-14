@@ -13,10 +13,13 @@ headset it came from, what the clip is for, and which camera::
     HB-0042_calib_L.mp4            HB-0042_calib_L.ts.csv
     HB-0042_check_d2start_R.mp4    HB-0042_check_d2start_R.ts.csv
     HB-0041_sync_d2start_L.mp4     (sync needs the left camera only)
+    HB-0041_pose_d2start_L.mp4     HB-0041_pose_d2start_R.mp4
 
-``kind`` is calib, check or sync. ``cam`` is L, R or SBS (one side-by-side
-video). ``tag`` is free text without underscores; two headsets whose sync
-clips share a tag are treated as one pair session.
+``kind`` is calib, check, sync or pose. ``cam`` is L, R or SBS (one
+side-by-side video). ``tag`` is free text without underscores; two headsets
+whose sync (or pose) clips share a tag are treated as one pair session.
+(This ``tag`` is a label in the file name. The AprilTag on a headband is
+always called a "headband tag" here.)
 
 Purchasability
 --------------
@@ -48,10 +51,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .sidecar import sidecar_anchor
+from .tagplan import DEFAULT_TAG_MM, HEADBAND_IDS, assign_tags
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi"}
 NAME_RE = re.compile(
-    r"^(?P<serial>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<kind>calib|check|sync)(?:_(?P<tag>[A-Za-z0-9-]+))?_(?P<cam>L|R|SBS)$",
+    r"^(?P<serial>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<kind>calib|check|sync|pose)(?:_(?P<tag>[A-Za-z0-9-]+))?_(?P<cam>L|R|SBS)$",
     re.IGNORECASE,
 )
 SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
@@ -68,7 +72,8 @@ SESSION_STATES = {
     "stalled": ("critical", "alert", "Upload stalled"),
 }
 
-KIND_ORDER = {"calib": 0, "check": 1, "sync": 2}
+KIND_ORDER = {"calib": 0, "check": 1, "sync": 2, "pose": 3}
+PAIR_KINDS = ("sync", "pose")   # recorded by two headsets together; grouped by tag, filed under the pair
 
 
 def utcnow() -> _dt.datetime:
@@ -194,7 +199,7 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
     """Group the inbox files into sessions. Unrecognised files are ignored.
 
     ``known_pairs`` (iterable of serial pairs) is how two pairs can share one
-    sync tag; see ``_split_pairs``."""
+    sync or pose tag; see ``_split_pairs``."""
     if not inbox.exists():
         return []
     known = {frozenset(s.upper() for s in p) for p in known_pairs}
@@ -207,7 +212,7 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
             continue
         serial, kind = m["serial"].upper(), m["kind"].lower()
         tag, cam = (m["tag"] or ""), m["cam"].upper()
-        gkey = (kind, tag) if kind == "sync" else (kind, tag, serial)
+        gkey = (kind, tag) if kind in PAIR_KINDS else (kind, tag, serial)
         files = groups.setdefault(gkey, {}).setdefault(serial, {})
         files[cam] = p
         ts = _sidecar_for(p)
@@ -216,7 +221,7 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
 
     units = []  # (kind, tag, files by serial): one session each
     for gkey, by_serial in groups.items():
-        if gkey[0] == "sync":
+        if gkey[0] in PAIR_KINDS:
             units += [(gkey[0], gkey[1], {s: by_serial[s] for s in g}) for g in _split_pairs(by_serial, known)]
         else:
             units.append((gkey[0], gkey[1], by_serial))
@@ -225,22 +230,27 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
     for kind, tag, by_serial in units:
         serials = sorted(by_serial)
         problems, warnings = [], []
-        if kind == "sync":
-            key = f"sync:{tag}:{'+'.join(serials)}"
+        if kind in PAIR_KINDS:
+            key = f"{kind}:{tag}:{'+'.join(serials)}"
             t = tag or "(none)"
             if len(serials) == 1:
-                problems.append(f"sync tag '{t}': only {serials[0]} has uploaded; waiting for its partner's clip")
+                problems.append(f"{kind} tag '{t}': only {serials[0]} has uploaded; waiting for its partner's clip")
             elif len(serials) > 2:
                 problems.append(
-                    f"sync tag '{t}' is used by {len(serials)} headsets ({', '.join(serials)}) and the pairs cannot be "
-                    f"told apart. Rename each pair's sync clips to their own tag (for example '{tag or 'pair'}-1' and '{tag or 'pair'}-2'), "
+                    f"{kind} tag '{t}' is used by {len(serials)} headsets ({', '.join(serials)}) and the pairs cannot be "
+                    f"told apart. Rename each pair's {kind} clips to their own tag (for example '{tag or 'pair'}-1' and '{tag or 'pair'}-2'), "
                     f"or list the pairs in the 'pairs' setting")
             for s in serials:
                 f = by_serial[s]
                 if "L" not in f and "SBS" not in f:
                     problems.append(f"{s}: waiting for the left camera clip")
-                elif not (f.get("L_ts") or f.get("SBS_ts")):
+                elif kind == "pose" and "SBS" not in f and "R" not in f:
+                    problems.append(f"{s}: waiting for the right camera clip")   # pose uses both cameras
+                elif kind == "sync" and not (f.get("L_ts") or f.get("SBS_ts")):
                     warnings.append(f"{s}: no timestamp sidecar; timing comes from the video frame rate")
+                elif kind == "pose" and "SBS" not in f and not (f.get("L_ts") and f.get("R_ts")):
+                    warnings.append(f"{s}: no timestamp sidecars: left/right frames are paired by number, "
+                                    "so one dropped frame will mismatch every pair after it")
         else:
             s = serials[0]
             key = f"{kind}:{s}:{tag}"
@@ -295,6 +305,8 @@ DEFAULT_SETTINGS = {
     "auto_process": True,
     "pairs": [],                      # [["HB-0041", "HB-0042"], ...]: tells apart pairs that share a sync tag
     "supervisor_name": "",            # shown to workers: "give this one to <name>"
+    "headband_tag_mm": DEFAULT_TAG_MM,  # caliper reading of the black square of a printed headband tag
+    "headband_tags": {},              # {"HB-0041": 50, ...}: which AprilTag id each headset wears
 }
 
 
@@ -311,6 +323,8 @@ SETTINGS_SCHEMA = {
     "auto_process": ("bool", None, None, False),
     "supervisor_name": ("text", None, 40, False),
     "pairs": ("pairs", None, None, False),
+    "headband_tag_mm": ("float", 10, 500, False),
+    "headband_tags": ("tagmap", None, None, False),
 }
 assert SETTINGS_SCHEMA.keys() == DEFAULT_SETTINGS.keys()
 
@@ -351,6 +365,25 @@ def check_setting(key: str, value):
                 raise ValueError(f"each of the {label} must be two different headset serials")
             out.append(sorted(x.upper() for x in p))
         return out
+    if kind == "tagmap":
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must map each headset serial to its tag id")
+        out = {}
+        for serial, tag_id in value.items():
+            if not (isinstance(serial, str) and SERIAL_RE.match(serial)):
+                raise ValueError(f"{label}: {serial!r} is not a headset serial")
+            if isinstance(tag_id, bool) or not isinstance(tag_id, (int, float)) or not math.isfinite(tag_id) \
+                    or tag_id != int(tag_id) or int(tag_id) not in HEADBAND_IDS:
+                raise ValueError(f"{label}: {serial} needs a whole tag id from {HEADBAND_IDS.start} to {HEADBAND_IDS.stop - 1}")
+            out[serial.upper()] = int(tag_id)
+        wearers: dict[int, list[str]] = {}
+        for serial, tag_id in sorted(out.items()):
+            wearers.setdefault(tag_id, []).append(serial)
+        for tag_id, who in sorted(wearers.items()):
+            if len(who) > 1:
+                raise ValueError(f"{label}: tag id {tag_id} is given to both {who[0]} and {who[1]}; "
+                                 "two headsets cannot wear the same tag id")
+        return out
     if kind == "enum":
         if value not in lo:
             raise ValueError(f"{label} must be one of {', '.join(lo)}")
@@ -370,7 +403,7 @@ class Store:
       settings.json
       ledger.json                     session key -> what happened to it
       headsets/<SERIAL>/<report id>.json   calibrations and checks
-      pairs/<A>__<B>/<report id>.json      syncs
+      pairs/<A>__<B>/<report id>.json      syncs and pose checks
     """
 
     def __init__(self, root: str | Path):
@@ -403,11 +436,50 @@ class Store:
 
     def update_settings(self, changes: dict) -> dict:
         with self.lock:
+            changes = dict(changes)
+            tags = changes.get("headband_tags")
+            if isinstance(tags, dict):
+                # The form a person saves can be older than the list on file (new headsets
+                # get ids by themselves), so its entries are merged into the list, never
+                # swapped for it. An empty id takes that headset off the list.
+                merged = dict(self.settings()["headband_tags"])
+                for serial, tag_id in tags.items():
+                    key = serial.upper() if isinstance(serial, str) else serial
+                    if tag_id is None or tag_id == "":
+                        merged.pop(key, None)
+                    else:
+                        merged[key] = tag_id
+                changes["headband_tags"] = merged
             clean = {k: check_setting(k, v) for k, v in changes.items()}   # all or nothing
             s = self.settings()
             s.update(clean)
             write_json(self.root / "settings.json", s)
             return s
+
+    def tag_ids(self, serials=()) -> dict[str, int]:
+        """Which headband tag id each headset wears. A serial not on file yet
+        gets the lowest free id, and that is saved at once, so the printed
+        sheet, the pose check and the Setup page can never disagree.
+
+        Raises ValueError when the list on file cannot be read or is not valid.
+        Ids are never made up around a broken list, because two callers would
+        make up different ones; saving the tag list on the Setup page repairs
+        it. A serial is absent from the result when no id is free."""
+        p = self.root / "settings.json"
+        with self.lock:
+            try:
+                raw = json.loads(p.read_text()) if p.exists() else {}
+                if not isinstance(raw, dict):
+                    raise ValueError("not a JSON object")
+                current = check_setting("headband_tags", raw.get("headband_tags", {}))
+            except (OSError, ValueError) as e:
+                raise ValueError(f"the headband tag list in {p.name} cannot be used ({e}). "
+                                 "Save the tag list on the Setup page to repair it") from None
+            wanted = assign_tags(current, [s.upper() for s in serials])
+            if wanted != current:
+                raw["headband_tags"] = wanted   # only this entry changes; the rest of the file stays as it is
+                write_json(p, raw)
+            return wanted
 
     # ledger -----------------------------------------------------------
     def ledger(self) -> dict:
@@ -491,14 +563,16 @@ class Store:
                 log.warning("skipping %s: not a pair folder", pd)
                 continue
             files = self._json_files(pd)
-            syncs = [r for r in files if r["_meta"].get("kind") != UNREADABLE]
-            syncs.sort(key=lambda r: r["_meta"].get("recorded_utc", ""))
+            good = sorted((r for r in files if r["_meta"].get("kind") != UNREADABLE),
+                          key=lambda r: r["_meta"].get("recorded_utc", ""))
+            poses = [r for r in good if r["_meta"].get("kind") == "pose"]
+            syncs = [r for r in good if r["_meta"].get("kind") != "pose"]
             try:
                 drift = pair_drift(syncs)
             except Exception as e:   # one malformed report must not hide every pair
                 log.warning("cannot compute drift for %s: %s", pd.name, e)
                 drift = []
-            out.append({"a": a, "b": b, "syncs": syncs, "drift": drift,
+            out.append({"a": a, "b": b, "syncs": syncs, "poses": poses, "drift": drift,
                         "unreadable": [r[UNREADABLE] for r in files if r["_meta"].get("kind") == UNREADABLE]})
         return out
 
@@ -525,6 +599,7 @@ def report_id(kind: str, recorded_utc: str, tag: str) -> str:
 REDO_BOARD = ("The cameras barely saw the board. Hold it 25 to 55 cm from your face in good light, "
               "keep it still, and keep it in view for the full 20 seconds.")
 REDO_SYNC = "Both of you look at the sync screen together for 10 seconds, close enough to fill your view."
+REDO_POSE = "Stand 0.5 to 1.5 m apart and look at each other's headsets for 5 seconds, then dock both."
 
 
 def was_measured(r: dict) -> bool:
@@ -541,18 +616,22 @@ def classify(r: dict) -> str:
 
     ok          nothing to do
     redo        the capture was bad and measured nothing (board not seen,
-                sync screen not seen). The worker just does it again. Not
-                evidence about the headset, so it does not touch the windows.
+                sync screen not seen, partner's headband tag not seen). The
+                worker just does it again. Not evidence about the headset, so
+                it does not touch the windows.
     swap        the measurement worked and the cameras have moved. Take the
                 headset out of use; a technician recalibrates it.
     supervisor  something only a supervisor or technician can fix (a full
-                calibration failed).
+                calibration failed; a headband tag is the wrong one, the
+                wrong size, or not flat).
     """
     if r.get("passed"):
         return "ok"
     kind = r.get("_meta", {}).get("kind")
     if kind == "check":
         return "swap" if was_measured(r) else "redo"
+    if kind == "pose":
+        return "supervisor" if was_measured(r) else "redo"
     if kind == "sync":
         return "redo"
     return "supervisor"
@@ -680,11 +759,13 @@ def headset_status(reports: list[dict], check_due_hours: float, now: _dt.datetim
             "calibration_id": good_cal[-1]["_meta"]["id"] if good_cal else None}
 
 
-def worker_state(status: dict, pending: list[dict], last_sync: dict | None, supervisor: str) -> dict:
+def worker_state(status: dict, pending: list[dict], last_sync: dict | None, supervisor: str,
+                 last_pose: dict | None = None) -> dict:
     """What a factory worker sees on the kiosk: one colour, one instruction.
 
     ``pending`` are this headset's inbox sessions not yet processed (see
-    ``App.pending_for``); ``last_sync`` is the latest sync report for its pair.
+    ``App.pending_for``); ``last_sync`` and ``last_pose`` are the latest sync
+    and pose reports for its pair.
     Text is keyed by ``code`` so it can be translated on the screen.
 
     Precedence is the RULES list below, first match wins. A measured
@@ -710,6 +791,8 @@ def worker_state(status: dict, pending: list[dict], last_sync: dict | None, supe
         (status["code"] == "redo", lambda: redo("redo", "Do the board check again", REDO_BOARD)),
         (last_sync is not None and not last_sync.get("passed"),
          lambda: redo("redo_sync", "Do the sync again", REDO_SYNC)),
+        (last_pose is not None and classify(last_pose) == "redo",
+         lambda: redo("redo_pose", "Look at your partner again", REDO_POSE)),
         (status["code"] == "due", lambda: redo("due", "Do the board check",
                                                "Hold the board in front of the headset for 20 seconds, then dock it.")),
     ]
@@ -746,12 +829,12 @@ def certificate(serial: str, reports: list[dict], now: _dt.datetime | None = Non
 
 
 def known_pairs(store: Store) -> set[tuple[str, str]]:
-    """Headset pairs the dashboard can trust: those with a PASSING sync on file
-    plus the ``pairs`` setting. A failed sync proves nothing (it may be the
-    wrongly grouped clips themselves), so it never teaches the grouping."""
+    """Headset pairs the dashboard can trust: those with a PASSING sync or pose
+    check on file plus the ``pairs`` setting. A failed one proves nothing (it
+    may be the wrongly grouped clips themselves), so it never teaches the grouping."""
     out = set()
     for p in store.pairs():
-        if any(s.get("passed") for s in p["syncs"]):
+        if any(s.get("passed") for s in p["syncs"] + p["poses"]):
             out.add((p["a"], p["b"]))
     for p in store.settings().get("pairs") or []:
         if isinstance(p, (list, tuple)) and len(p) == 2:

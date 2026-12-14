@@ -10,6 +10,9 @@ Known answers, so you can see every state the dashboard has:
 - HB-0043: never calibrated; its check clip cannot be scored.
 - HB-0041 + HB-0042 are a pair: syncs at both day starts. Headset B's
   clock is 2.5 s ahead and runs 20 ppm fast.
+- The pair also does a pose check at both day starts: each sees the other's
+  headband tag (HB-0041 wears tag 50, HB-0042 wears tag 51) from 0.90 m on
+  day 1 and 1.10 m on day 2.
 
 Files use the production format: separate L/R mp4s plus ``.ts.csv`` sidecars
 with a wall-clock anchor. The right encoder drops one frame in each
@@ -23,7 +26,9 @@ from pathlib import Path
 import cv2
 
 from .board import BoardSpec
-from .synth import SynthClock, SynthRig, render_calibration_session, render_sync_video
+from .synth import (SynthClock, SynthRig, random_tag_poses, render_calibration_session, render_sync_video,
+                    render_tag_session)
+from .tagplan import DEFAULT_TAG_MM, HEADBAND_IDS
 
 FPS = 60
 HOLD = 3  # each board pose is held for 3 frames, as a person holding a board would
@@ -61,6 +66,26 @@ def _sync_clip(out: Path, name: str, clock: SynthClock, true_start: float, origi
     ts = render_sync_video(out / f"{name}_L.mp4", clock, true_start, 10)
     wall = origin + _dt.timedelta(seconds=true_start + clock.phase_s)
     _sidecar(out / f"{name}_L.ts.csv", wall, [int(t * 1e9) for t in ts])
+
+
+def _pose_clip(out: Path, name: str, rig: SynthRig, tag_id: int, range_m: float, n_views: int, seed: int,
+               wall: _dt.datetime, size_mm: float = DEFAULT_TAG_MM) -> None:
+    """A headset looking at its partner, who wears ``tag_id``, from ``range_m`` away."""
+    import numpy as np
+    wl = cv2.VideoWriter(str(out / f"{name}_L.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), FPS, rig.size)
+    wr = cv2.VideoWriter(str(out / f"{name}_R.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), FPS, rig.size)
+    host0 = 5_000_000_000 + seed * 1_000_000
+    ts = []
+    poses = random_tag_poses(np.random.default_rng(seed), n_views, z_m=(range_m, range_m))
+    for _, _, L, R in render_tag_session(tag_id, size_mm / 1000, rig, poses, seed=seed):
+        for _ in range(HOLD):
+            wl.write(L)
+            wr.write(R)
+            ts.append(host0 + int(len(ts) * 1e9 / FPS))
+    wl.release()
+    wr.release()
+    _sidecar(out / f"{name}_L.ts.csv", wall, ts)
+    _sidecar(out / f"{name}_R.ts.csv", wall, [t + 300_000 for t in ts])
 
 
 def make_demo_fleet(inbox: str | Path, now: _dt.datetime | None = None, quick: bool = False, log=print) -> Path:
@@ -106,5 +131,12 @@ def make_demo_fleet(inbox: str | Path, now: _dt.datetime | None = None, quick: b
         log(f"  rendering sync {tag}")
         _sync_clip(out, f"HB-0041_sync_{tag}", A, t, origin)
         _sync_clip(out, f"HB-0042_sync_{tag}", B, t + 0.4, origin)
+    # Pair pose checks: each headset sees the other's headband tag. Ids follow the
+    # dashboard's own rule (lowest free id in serial order): HB-0041 -> 50, HB-0042 -> 51.
+    tag41, tag42 = HEADBAND_IDS.start, HEADBAND_IDS.start + 1
+    for tag, at, dist, seed in (("d1start", h(day1, 0.03), 0.90, 31), ("d2start", h(day2, 0.03), 1.10, 33)):
+        log(f"  rendering pose {tag}")
+        _pose_clip(out, f"HB-0041_pose_{tag}", rig41, tag42, dist, 12, seed, at)
+        _pose_clip(out, f"HB-0042_pose_{tag}", rig42, tag41, dist, 12, seed + 1, at)
     log(f"wrote demo uploads to {out}")
     return out

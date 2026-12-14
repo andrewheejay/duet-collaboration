@@ -12,6 +12,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .tagplan import BOARD_IDS, FAMILY
+
 ARUCO_DICTS = {
     name: getattr(cv2.aruco, name)
     for name in dir(cv2.aruco)
@@ -25,7 +27,7 @@ class BoardSpec:
     squares_y: int = 8
     square_mm: float = 30.0
     marker_mm: float = 22.0
-    dictionary: str = "DICT_5X5_250"
+    dictionary: str = FAMILY   # AprilTag 36h11, ids 0 to 43 (see tagplan); older boards say DICT_5X5_250
     legacy_pattern: bool = False
 
     # ---- construction -------------------------------------------------
@@ -42,6 +44,12 @@ class BoardSpec:
             self.aruco_dictionary(),
         )
         board.setLegacyPattern(self.legacy_pattern)
+        top = int(np.max(board.getIds()))
+        if self.dictionary == FAMILY and top not in BOARD_IDS:
+            raise ValueError(
+                f"A {self.squares_x}x{self.squares_y} board uses tag ids up to {top}, but only ids up to "
+                f"{BOARD_IDS.stop - 1} are kept for the board (higher ids are headband tags and the sync code). "
+                "Use fewer squares.")
         return board
 
     def with_measured_square(self, measured_square_mm: float) -> "BoardSpec":

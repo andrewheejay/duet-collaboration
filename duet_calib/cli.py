@@ -16,9 +16,10 @@ import numpy as np
 from .board import BoardSpec, write_printable
 from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
 from .detect import BoardDetector
-from .jobs import build_check_report, build_sync_report
+from .jobs import build_check_report, build_pose_report, build_sync_report
 from .io import PairingStats, iter_frames, iter_stereo
-from .sync import DEFAULT_PERIOD_MS, estimate_offset, lr_consistency, read_codes, write_sync_page
+from .sync import DEFAULT_PERIOD_MS, estimate_offset, lr_consistency, read_codes, wrap_s, write_sync_page
+from .tagplan import DEFAULT_TAG_MM, FAMILY, FAMILY_NAME, HEADBAND_IDS, assign_tags
 
 
 def _spec(args) -> BoardSpec:
@@ -128,7 +129,9 @@ def _mono_codes(video, sbs_flag, ts, fps):
 def cmd_sync(a):
     ta, ca = _mono_codes(a.a, a.a_sbs, a.a_timestamps, a.a_fps)
     tb, cb = _mono_codes(a.b, a.b_sbs, a.b_timestamps, a.b_fps)
-    rep = build_sync_report(str(a.a), str(a.b), ta, ca, tb, cb, coarse=a.coarse_offset_s, period_ms=a.period_ms)
+    # Without --coarse-offset-s nothing says which cycle of the code is the right one, so long clips fail closed.
+    rep = build_sync_report(str(a.a), str(a.b), ta, ca, tb, cb, coarse=a.coarse_offset_s or 0.0, period_ms=a.period_ms,
+                            coarse_known=a.coarse_offset_s is not None)
     from .fleet import boot_offset_s, read_sidecar_anchor
     anchors = [read_sidecar_anchor(Path(t)) if t else None for t in (a.a_timestamps, a.b_timestamps)]
     rep["_meta"] = {"host_minus_wall_s": {rep["a"]: boot_offset_s(anchors[0]), rep["b"]: boot_offset_s(anchors[1])}}
@@ -139,6 +142,77 @@ def cmd_sync(a):
         print("note:", n)
     if not rep["passed"]:
         print("FAIL. " + rep["action"] + " " + "; ".join(rep["reasons"]))
+    _write(a.out, rep)
+    return 0 if rep["passed"] else 2
+
+
+def cmd_tags(a):
+    from .tags import write_tag_sheet
+    serials = [s.upper() for s in a.serials]
+    if a.ids:
+        if len(a.ids) != len(serials):
+            print("give one --ids value per serial")
+            return 2
+        tags = dict(zip(serials, a.ids))
+        bad = sorted(i for i in set(a.ids) if i not in HEADBAND_IDS)
+        if bad or len(set(a.ids)) != len(a.ids) or len(set(serials)) != len(serials):
+            print(f"each serial needs its own tag id from {HEADBAND_IDS.start} to {HEADBAND_IDS.stop - 1}"
+                  + (f" (not {', '.join(map(str, bad))})" if bad else " (a serial or an id is repeated)"))
+            return 2
+    else:
+        tags = assign_tags({}, serials)
+        if len(tags) < len(set(serials)):
+            print(f"only {len(HEADBAND_IDS)} headband tag ids exist; {len(set(serials)) - len(tags)} serials got none")
+            return 2
+    try:
+        pdf = write_tag_sheet(tags, a.out, size_mm=a.size_mm, page=a.page)
+    except ValueError as err:
+        print(f"cannot write the tag sheet: {err}")
+        return 2
+    reg = Path(a.out).with_suffix(".json")
+    reg.write_text(json.dumps({"family": FAMILY_NAME, "size_mm": a.size_mm, "tags": tags}, indent=2))
+    print(f"wrote {pdf} and {reg}")
+    for s, i in sorted(tags.items()):
+        print(f"  {s}: tag id {i}")
+    print("Print at 100% / Actual size, check the 100 mm line, glue each tag flat on its headband with the label at "
+          "the bottom, and measure the black square with calipers.")
+    return 0
+
+
+def cmd_pose(a):
+    from .tags import measure_tags
+    views = []
+    for me, other in (("a", "b"), ("b", "a")):
+        g = lambda k: getattr(a, f"{me}_{k}", None)
+        if not (g("left") or g("sbs")):
+            continue
+        want = getattr(a, f"{other}_tag")
+        if not g("calib") or want is None:
+            print(f"headset {me.upper()}'s clip needs --{me}-calib and --{other}-tag (the tag its partner wears)")
+            return 2
+        cal = load_calibration(g("calib"))
+        stats = PairingStats()
+        frames = iter_stereo(left=g("left"), right=g("right"), sbs=g("sbs"), timestamps=g("timestamps"), fps=g("fps"),
+                             left_timestamps=g("left_timestamps"), right_timestamps=g("right_timestamps"),
+                             step=a.step, stats=stats)
+        m = measure_tags(frames, cal, a.tag_size_mm / 1000.0)
+        views.append({"serial": cal.get("serial") or f"headset {me.upper()}", "sees": f"headset {other.upper()}",
+                      "expected_tag": want, "measure": m, "pairing": _pairing_note(stats)})
+    if not views:
+        print("give at least headset A's clip: --a-calib, --a-left and --a-right (or --a-sbs), and --b-tag")
+        return 2
+    if len(views) == 2:   # name each partner by the other clip's serial
+        views[0]["sees"], views[1]["sees"] = views[1]["serial"], views[0]["serial"]
+    rep = build_pose_report(views, a.tag_size_mm)
+    for me, v in rep["views"].items():
+        if "range_m" in v:
+            size = f", tag measures {v['measured_tag_mm']:.1f} mm" if v["measured_tag_mm"] else ""
+            print(f"{me} sees tag {v['expected_tag']} at {v['range_m']:.3f} m ({abs(v['right_deg']):.1f} deg "
+                  f"{'right' if v['right_deg'] >= 0 else 'left'}, {abs(v['up_deg']):.1f} deg {'up' if v['up_deg'] >= 0 else 'down'}) "
+                  f"in {v['frames_with_tag']} of {v['frames']} frames, fit {v['reproj_px']:.2f} px{size}")
+    for n in rep["notes"]:
+        print("note:", n)
+    print("PASS" if rep["passed"] else "FAIL. " + rep["action"] + ". " + "; ".join(rep["reasons"]))
     _write(a.out, rep)
     return 0 if rep["passed"] else 2
 
@@ -192,7 +266,8 @@ def cmd_demo(a):
     the case the timestamp pairing exists for.
     """
     import cv2
-    from .synth import SynthClock, SynthRig, render_calibration_session, render_sync_video
+    from .synth import (SynthClock, SynthRig, random_tag_poses, render_calibration_session, render_sync_video,
+                        render_tag_session)
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -220,12 +295,27 @@ def cmd_demo(a):
         ts = render_sync_video(out / f"{name}_sync_L.mp4", clk, start, 10)
         rows = ["frame,t_host_ns"] + [f"{k},{int(t * 1e9)}" for k, t in enumerate(ts)]
         (out / f"{name}_sync_L.ts.csv").write_text("\n".join(rows))
-    print(f"wrote demo data to {out}. Truth: baseline 60.0 mm, one dropped right frame, headset B clock = A + 2500.0 ms")
+    # The same headset looking at a partner who wears headband tag 51, about 0.9 m away.
+    partner_tag = HEADBAND_IDS.start + 1
+    poses = random_tag_poses(np.random.default_rng(4), 30, z_m=(0.9, 0.9))
+    wl = cv2.VideoWriter(str(out / f"{serial}_pose_L.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 60, rig.size)
+    wr = cv2.VideoWriter(str(out / f"{serial}_pose_R.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 60, rig.size)
+    for _, _, L, R in render_tag_session(partner_tag, DEFAULT_TAG_MM / 1000, rig, poses, seed=4):
+        wl.write(L); wr.write(R)
+    wl.release(); wr.release()
+    rows = ["frame,t_host_ns"] + [f"{k},{t0 + int(k * 1e9 / 60)}" for k in range(len(poses))]
+    for name in ("L", "R"):
+        (out / f"{serial}_pose_{name}.ts.csv").write_text("\n".join(rows))
+    print(f"wrote demo data to {out}. Truth: baseline 60.0 mm, one dropped right frame, headset B clock = A + 2500.0 ms, "
+          f"partner's tag {partner_tag} ({DEFAULT_TAG_MM:g} mm) at 0.900 m")
     print(f"  duetcal calibrate --board {out}/board.json --serial {serial} --step 1 "
           f"--left {out}/{serial}_calib_L.mp4 --left-timestamps {out}/{serial}_calib_L.ts.csv "
           f"--right {out}/{serial}_calib_R.mp4 --right-timestamps {out}/{serial}_calib_R.ts.csv --out {out}/calib.json")
     print(f"  duetcal sync --a {out}/HB-A_sync_L.mp4 --a-timestamps {out}/HB-A_sync_L.ts.csv "
           f"--b {out}/HB-B_sync_L.mp4 --b-timestamps {out}/HB-B_sync_L.ts.csv --coarse-offset-s 2 --out {out}/sync.json")
+    print(f"  duetcal pose --a-calib {out}/calib.json --b-tag {partner_tag} --step 1 "
+          f"--a-left {out}/{serial}_pose_L.mp4 --a-left-timestamps {out}/{serial}_pose_L.ts.csv "
+          f"--a-right {out}/{serial}_pose_R.mp4 --a-right-timestamps {out}/{serial}_pose_R.ts.csv --out {out}/pose.json")
     return 0
 
 
@@ -245,14 +335,14 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="duetcal", description="Duet headset calibration and sync")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    b = sub.add_parser("board", help="write a printable ChArUco board PDF + spec JSON")
+    b = sub.add_parser("board", help="write a printable ChArUco board PDF + spec JSON (AprilTag 36h11 markers)")
     b.add_argument("--out", default="duet_board.pdf")
     b.add_argument("--page", default="A3")
     b.add_argument("--squares-x", type=int, default=11)
     b.add_argument("--squares-y", type=int, default=8)
     b.add_argument("--square-mm", type=float, default=30.0)
     b.add_argument("--marker-mm", type=float, default=22.0)
-    b.add_argument("--dictionary", default="DICT_5X5_250")
+    b.add_argument("--dictionary", default=FAMILY, help="marker family (default AprilTag 36h11, ids 0 to 43)")
     b.set_defaults(fn=cmd_board)
 
     s = sub.add_parser("sync-page", help="write the HTML sync display for a phone")
@@ -284,9 +374,37 @@ def main(argv=None) -> int:
         y.add_argument(f"--{who}-timestamps")
         y.add_argument(f"--{who}-fps", type=float)
     y.add_argument("--period-ms", type=float, default=DEFAULT_PERIOD_MS)
-    y.add_argument("--coarse-offset-s", type=float, default=0.0, help="rough t_B - t_A from device clocks (within +/-35 s)")
+    y.add_argument("--coarse-offset-s", type=float, default=None,
+                   help=f"rough t_B - t_A from device clocks (within +/-{wrap_s() / 2:.0f} s). Needed when a clip is "
+                        f"longer than one cycle of the code ({wrap_s():.0f} s); shorter clips do not need it")
     y.add_argument("--out", default="sync.json")
     y.set_defaults(fn=cmd_sync)
+
+    t = sub.add_parser("tags", help="write a printable sheet of headband AprilTags, one per headset")
+    t.add_argument("--serials", nargs="+", required=True, help="headset serials, e.g. HB-0041 HB-0042")
+    t.add_argument("--ids", nargs="+", type=int, help=f"tag id per serial ({HEADBAND_IDS.start} to {HEADBAND_IDS.stop - 1}); "
+                                                      f"default: {HEADBAND_IDS.start}, {HEADBAND_IDS.start + 1}, ... in serial order")
+    t.add_argument("--size-mm", type=float, default=DEFAULT_TAG_MM, help="edge of the black square (default 80)")
+    t.add_argument("--page", default="A4", help="A4, LETTER or A3")
+    t.add_argument("--out", default="duet_tags.pdf")
+    t.set_defaults(fn=cmd_tags)
+
+    o = sub.add_parser("pose", help="where the partner's headband tag is, seen from a calibrated headset (one or both ways)")
+    for who, other in (("a", "b"), ("b", "a")):
+        W = who.upper()
+        o.add_argument(f"--{who}-calib", help=f"headset {W}'s calibration JSON")
+        o.add_argument(f"--{who}-left", help=f"headset {W} left camera video or image folder")
+        o.add_argument(f"--{who}-right", help=f"headset {W} right camera video or image folder")
+        o.add_argument(f"--{who}-sbs", help=f"headset {W} side-by-side video")
+        o.add_argument(f"--{who}-left-timestamps")
+        o.add_argument(f"--{who}-right-timestamps")
+        o.add_argument(f"--{who}-timestamps")
+        o.add_argument(f"--{who}-fps", type=float)
+        o.add_argument(f"--{who}-tag", type=int, help=f"the tag id headset {W} wears (looked for in headset {other.upper()}'s clip)")
+    o.add_argument("--tag-size-mm", type=float, default=DEFAULT_TAG_MM, help="measured edge of the black square")
+    o.add_argument("--step", type=int, default=3, help="use every Nth frame (default 3)")
+    o.add_argument("--out", default="pose.json")
+    o.set_defaults(fn=cmd_pose)
 
     d = sub.add_parser("drift", help="clock drift from a start-of-shift and end-of-shift sync")
     d.add_argument("--start", required=True)
