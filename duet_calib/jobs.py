@@ -327,7 +327,13 @@ def run_pose(session: Session, store: Store, settings: dict, progress) -> Path:
         rep["_meta"] = _meta(session, calibration_ids={s: c[0] for s, c in cals.items()})
         return _file_report(store.pair_dir(a, b), rid, rep, store)
     tag_ids = store.tag_ids([a, b])
-    if any(s not in tag_ids for s in (a, b)):
+    without = [s for s in (a, b) if s not in tag_ids]
+    if without:
+        was_cleared = set(store.settings().get("headband_tags_cleared", []))
+        cleared = [s for s in without if s.upper() in was_cleared]
+        if cleared:   # no id on purpose, which is not the same as no id being free
+            raise ValueError(f"{' and '.join(cleared)} has no headband tag id: it was cleared on the Setup page. "
+                             "Type the id of the tag it wears there, then press Rerun.")
         raise ValueError(NO_FREE_ID + ", then press Rerun.")
     # "Use every Nth frame" is sized for the 2-minute calibration clip, so it is capped here.
     step = min(int(settings.get("step") or 3), POSE_MAX_STEP)

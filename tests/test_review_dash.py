@@ -123,8 +123,8 @@ def test_a_cleared_headset_that_still_sends_a_pose_clip_gets_the_no_id_error_not
     store.update_settings({"headband_tags": {"HB-0002": None}})
     sess = Session(key="pose:s1:HB-0001+HB-0002", kind="pose", serials=["HB-0001", "HB-0002"], tag="s1", files={},
                    recorded_utc=ago(5), time_source="sidecar", fingerprint="f", complete=True)
-    with pytest.raises(ValueError, match="Clear the id of a headset that is gone"):
-        run_pose(sess, store, store.settings(), lambda *_: None)
+    with pytest.raises(ValueError, match="HB-0002 has no headband tag id: it was cleared on the Setup page"):
+        run_pose(sess, store, store.settings(), lambda *_: None)   # says why, not "all ids are in use"
     assert store.tag_ids() == {"HB-0001": 50}                            # and still no id for it
 
 

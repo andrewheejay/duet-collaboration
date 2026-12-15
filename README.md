@@ -67,7 +67,7 @@ Code: `fleet.py` (inbox parsing, store, window rules, no OpenCV), `jobs.py` (run
 
 ```bash
 pip install -e .          # gives you the `duetcal` command
-python -m pytest -q       # 85 tests (engine ground truth, tags, dashboard), 3 to 4 min
+python -m pytest -q       # 131 tests (engine ground truth, tags, dashboard, review regressions), about 4 min
 ```
 
 ## Field routine
