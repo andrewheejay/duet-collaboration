@@ -89,6 +89,7 @@ def write_tag_sheet(tags: dict[str, int], out_pdf: str | Path, size_mm: float = 
     from PIL import Image
     from reportlab.lib.units import mm
     from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
 
     if not tags:
@@ -131,9 +132,10 @@ def write_tag_sheet(tags: dict[str, int], out_pdf: str | Path, size_mm: float = 
         img = Image.fromarray(tag_image(tag_id, cell_px=100, quiet_cells=0))
         c.drawImage(ImageReader(img), slot["x"] * mm, Y(slot["y"] + size_mm), width=size_mm * mm, height=size_mm * mm)
         c.setFillGray(0)
-        c.setFont("Helvetica-Bold", 8)
-        c.drawCentredString((slot["block_x"] + b / 2) * mm, Y(slot["block_y"] + b - 1.6),
-                            f"{serial}   {FAMILY_NAME} id {tag_id}   {size_mm:g} mm   this edge down")
+        label = f"{serial}   {FAMILY_NAME} id {tag_id}   {size_mm:g} mm   this edge down"
+        # Below about 46 mm the label is wider than the block: shrink it, so cutting on the dashed line keeps all of it.
+        c.setFont("Helvetica-Bold", min(8.0, 8.0 * (b - 2) * mm / stringWidth(label, "Helvetica-Bold", 8)))
+        c.drawCentredString((slot["block_x"] + b / 2) * mm, Y(slot["block_y"] + b - 1.6), label)
     footer()
     c.showPage()
     c.save()
@@ -155,7 +157,13 @@ class TagDetector:
     refinement). Plain corner refinement pulls the corners of a small blurred
     tag inwards, which made tags read about 1% too far away; the edge fit does
     not, and running it on the cut-out keeps it fast. A tag whose edges cannot
-    be fitted is left out, so everything returned is precise."""
+    be fitted at any enlargement is left out, so nothing returned comes from
+    the rough first pass.
+
+    How precise (synthetic pictures, 80 mm tag at 1 to 1.5 m): about 0.05 to
+    0.1 px for a tag rolled 5 degrees or more. A level tag, its edges along
+    the pixel rows, reads 0.3 to 0.5 px off, which is 2 to 4 mm of position
+    and up to 2.3% of tag size at 1.5 m."""
 
     def __init__(self, ids: Iterable[int] = HEADBAND_IDS, refine_px: float = 96.0):
         self.ids, self.refine_px = set(ids), refine_px
@@ -170,19 +178,20 @@ class TagDetector:
         x0, y0 = np.maximum(np.floor(quad.min(0) - pad).astype(int), 0)
         x1, y1 = np.ceil(quad.max(0) + pad).astype(int)
         crop = gray[y0:y1, x0:x1]
-        scale = int(np.clip(np.ceil(self.refine_px / max(edge, 1e-6)), 1, 4))
-        if scale > 1:
-            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        corners, ids, _ = self.fine.detectMarkers(crop)
-        if ids is None:
-            return None
-        for c, i in zip(corners, np.asarray(ids).reshape(-1)):
-            if int(i) == tag_id:
-                # OpenCV's AprilTag refinement reports corners with pixel *edges* on the integers
-                # (half a pixel more than every other OpenCV corner). So the cut-out's edge
-                # coordinate divides straight by the scale, and one half pixel comes off to get
-                # back to pixel centres, which is what the calibration uses.
-                return c.reshape(4, 2).astype(np.float64) / scale - 0.5 + [x0, y0]
+        # Enlarging also enlarges the blur, and the edge fit finds no square once an edge is about
+        # 5 px soft. So on a soft picture the largest enlargement fails where a smaller one works:
+        # try each in turn, down to the cut-out as it is. The first-pass corners are never used
+        # instead (they sit inside the true edge and read the tag 1 to 2.5% too far).
+        for scale in range(int(np.clip(np.ceil(self.refine_px / max(edge, 1e-6)), 1, 4)), 0, -1):
+            big = crop if scale == 1 else cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            corners, ids, _ = self.fine.detectMarkers(big)
+            for c, i in zip(corners, np.asarray(ids).reshape(-1) if ids is not None else ()):
+                if int(i) == tag_id:
+                    # OpenCV's AprilTag refinement reports corners with pixel *edges* on the integers
+                    # (half a pixel more than every other OpenCV corner). So the cut-out's edge
+                    # coordinate divides straight by the scale, and one half pixel comes off to get
+                    # back to pixel centres, which is what the calibration uses.
+                    return c.reshape(4, 2).astype(np.float64) / scale - 0.5 + [x0, y0]
         return None
 
     def detect(self, img: np.ndarray) -> dict[int, np.ndarray]:
@@ -291,16 +300,35 @@ def tag_pose(left: np.ndarray | None, right: np.ndarray | None, size_m: float, c
         for rv, tv in zip(rvs, tvs):
             Rt = Rc.T @ cv2.Rodrigues(rv)[0]                      # into the left camera frame
             seeds.append(np.concatenate([cv2.Rodrigues(Rt)[0].ravel(), (Rc.T @ (tv.reshape(3, 1) - Tc)).ravel()]))
+    # OpenCV's IPPE answers NaN (it does not raise) for a few perfectly good squares, and NaN gets past
+    # every "is it too big" test further on. So only finite numbers go in, and only finite ones come out.
+    seeds = [s for s in seeds if np.all(np.isfinite(s))]
     if not seeds:
         return None
     meas = np.concatenate(meas)
-    p, cost = min((_refine(s, obj, cams, meas) for s in seeds), key=lambda x: x[1])
+    fits = [(p, cost) for p, cost in (_refine(s, obj, cams, meas) for s in seeds) if np.all(np.isfinite(p)) and np.isfinite(cost)]
+    if not fits:
+        return None
+    p, cost = min(fits, key=lambda x: x[1])
     if p[5] <= 0:
         return None
     pose = TagPose(cv2.Rodrigues(p[:3].reshape(3, 1))[0], p[3:].copy(), float(np.sqrt(cost / (len(meas) / 2))), len(cams))
     if left is not None and right is not None:
         pose.size_ratio = _size_ratio(left, right, obj, cal)
     return pose
+
+
+def _undistorted(corners, K, D) -> np.ndarray | None:
+    """Pixel corners -> the same points with the lens distortion taken out (x/z, y/z).
+
+    Taking distortion out is iterative, and OpenCV's default of 5 rounds is not enough far off the
+    axis of a wide lens (an 80 mm tag read 85 mm there). So it runs until it settles, and the answer
+    is checked by putting the distortion back: where the lens model folds over it never settles,
+    and that is None, not a wrong number."""
+    px = np.asarray(corners, float).reshape(-1, 1, 2)
+    x = cv2.undistortPoints(px, K, D, criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 200, 1e-10)).reshape(-1, 2)
+    back = cv2.projectPoints(np.column_stack([x, np.ones(len(x))]), np.zeros(3), np.zeros(3), K, D)[0]
+    return x if np.all(np.isfinite(back)) and np.abs(back - px).max() < 0.05 else None
 
 
 def _size_ratio(left, right, obj, cal) -> float | None:
@@ -310,28 +338,37 @@ def _size_ratio(left, right, obj, cal) -> float | None:
     the distance outright (from the calibrated baseline). Their ratio is the
     tag's true size over the size we assumed, so a tag printed at the wrong
     scale shows up here."""
-    KL, DL, KR, DR = cal["left"]["K"], cal["left"]["D"], cal["right"]["K"], cal["right"]["D"]
-    xl = cv2.undistortPoints(np.asarray(left, float).reshape(-1, 1, 2), KL, DL).reshape(-1, 2)
-    xr = cv2.undistortPoints(np.asarray(right, float).reshape(-1, 1, 2), KR, DR).reshape(-1, 2)
+    xl = _undistorted(left, cal["left"]["K"], cal["left"]["D"])
+    xr = _undistorted(right, cal["right"]["K"], cal["right"]["D"])
+    if xl is None or xr is None:
+        return None
     P1 = np.hstack([np.eye(3), np.zeros((3, 1))])
     P2 = np.hstack([cal["stereo"]["R"], cal["stereo"]["T_m"]])
     X = cv2.triangulatePoints(P1, P2, xl.T, xr.T)
     if np.any(np.abs(X[3]) < 1e-12):
         return None
     centre = (X[:3] / X[3]).mean(1)
-    ok, rv, tv = cv2.solvePnP(obj, np.asarray(left, float).reshape(-1, 1, 2), KL, DL, flags=cv2.SOLVEPNP_IPPE)
-    d_mono = float(np.linalg.norm(tv)) if ok else 0.0
-    if centre[2] <= 0 or d_mono <= 0:
+    try:
+        ok, rv, tv = cv2.solvePnP(obj, xl.reshape(-1, 1, 2), np.eye(3), None, flags=cv2.SOLVEPNP_IPPE)
+    except cv2.error:
         return None
-    return float(np.linalg.norm(centre) / d_mono)
+    d_mono = float(np.linalg.norm(tv)) if ok else 0.0
+    ratio = float(np.linalg.norm(centre) / d_mono) if d_mono > 0 else np.nan
+    if not np.isfinite(ratio) or centre[2] <= 0:      # IPPE can answer NaN without raising
+        return None
+    return ratio
 
 
 def measure_tags(frames: Iterable[tuple[int, float, np.ndarray, np.ndarray]], cal: dict, size_m: float,
-                 ids: Iterable[int] = HEADBAND_IDS, progress=None) -> dict:
+                 ids: Iterable[int] = HEADBAND_IDS, progress=None, partner: int | None = None) -> dict:
     """Find and locate every headband tag in a stereo recording.
 
     Returns ``{"frames": n, "tags": {id: [observation, ...]}}``; one
-    observation per frame the tag was seen in (by either camera)."""
+    observation per frame the tag was seen in (by either camera).
+
+    ``progress(k, n)`` is called per frame with how many frames tag ``partner``
+    (the id the partner wears) was read in so far; with no ``partner``, the
+    most-read tag."""
     det = TagDetector(ids)
     tags: dict[int, list[dict]] = {}
     n = 0
@@ -357,7 +394,7 @@ def measure_tags(frames: Iterable[tuple[int, float, np.ndarray, np.ndarray]], ca
                 "rvec": cv2.Rodrigues(pose.R)[0].ravel().tolist(), "rms_px": pose.rms_px, "edge_px": edge,
                 "cams": pose.cams, "size_ratio": pose.size_ratio, "facing_deg": pose.facing_deg})
         if progress:
-            progress(k, max((len(v) for v in tags.values()), default=0))
+            progress(k, len(tags.get(partner, ())) if partner is not None else max((len(v) for v in tags.values()), default=0))
     return {"frames": n, "tags": tags}
 
 
@@ -370,6 +407,11 @@ class PoseThresholds:
     max_reproj_px: float = 2.0        # a flat square of the right size must explain the corners this well
     max_size_error: float = 0.03      # measured tag size may differ from the Setup value by this fraction
     range_note_m: float = 0.15        # the two directions disagreeing by more is noted, not failed
+    # A tag other than the partner's is "the wrong tag" only where a partner stands: in view for this
+    # share of the sampled frames, and its median direction this close to straight ahead. No distance
+    # limit: workers may stand 2 to 3 m apart.
+    wrong_tag_min_share: float = 0.5
+    wrong_tag_max_deg: float = 30.0
 
 
 HOW_TO_LOOK = "Stand 0.5 to 1.5 m apart and look at each other's headsets for 5 seconds."
@@ -394,6 +436,12 @@ def _summarise(obs: list[dict], size_mm: float) -> dict:
     }
 
 
+def _off_axis_deg(obs: list[dict]) -> float:
+    """How far from straight ahead the tag was, as the angle of its median position."""
+    med = np.median(np.array([o["t_m"] for o in obs]), axis=0)
+    return float(np.degrees(np.arctan2(np.hypot(med[0], med[1]), med[2])))
+
+
 def pose_report(views: list[dict], size_mm: float, th: PoseThresholds | None = None,
                 owners: dict[int, str] | None = None) -> dict:
     """Score a pair pose check.
@@ -409,6 +457,11 @@ def pose_report(views: list[dict], size_mm: float, th: PoseThresholds | None = N
       partner's should be, tag size not what Setup says, tag not flat): a
       supervisor fixes it. This wins over a redo when one clip has each.
 
+    "Where the partner's should be" is meant literally: the other tag has to be
+    in view for at least half the clip and roughly straight ahead, and the
+    partner's own tag never seen. Any other tag in the picture is someone from
+    another pair, and the clip is a plain redo that names the tag.
+
     ``measured`` is False only for the plain redo.
     """
     th = th or PoseThresholds()
@@ -416,6 +469,9 @@ def pose_report(views: list[dict], size_mm: float, th: PoseThresholds | None = N
     out_views, faults, redo, notes, frames = {}, [], [], [], {}
     if not views:
         redo.append("no headset recorded a pose clip")
+    names = [v["serial"] for v in views]
+    if len(set(names)) != len(names):   # the report is keyed by serial: two views under one name would become one
+        raise ValueError(f"two views have the same serial ({', '.join(names)}); each headset needs its own name")
     for v in views:
         me, other, want = v["serial"], v["sees"], int(v["expected_tag"])
         tags = v["measure"]["tags"]
@@ -443,17 +499,24 @@ def pose_report(views: list[dict], size_mm: float, th: PoseThresholds | None = N
                               f"reprint at 100%. If it is, {me}'s cameras have moved or its calibration scale is off: "
                               f"run a board check on {me}")
         else:
-            # Another tag only counts as "the wrong tag" when the partner's own tag was never
-            # seen at all. People from other pairs walk through the picture all the time.
-            wrong = sorted(((len(o), k) for k, o in tags.items() if k != want and len(o) >= th.min_frames), reverse=True)
-            if wrong and not obs:
-                k = wrong[0][1]
-                whose = f" (assigned to {owners[k]})" if k in owners else ""
-                faults.append(f"{me} saw tag {k}{whose} and never {other}'s tag {want}. Either {other} is wearing the "
-                              f"wrong tag, the tag list in Setup is wrong, or {me} and {other} were not partners here")
+            # Another tag only counts as "the wrong tag" when the partner's own tag was never seen
+            # at all AND the other tag was where the partner would be. People from other pairs
+            # stand in the picture all the time, a few metres off or to one side.
+            others = sorted(((len(o), k) for k, o in tags.items() if k != want), reverse=True)
+            name = lambda k: f"tag {k}" + (f" (assigned to {owners[k]})" if k in owners else "")
+            partner_like = [k for n, k in others if n >= max(th.min_frames, th.wrong_tag_min_share * n_frames)
+                            and _off_axis_deg(tags[k]) <= th.wrong_tag_max_deg]
+            if partner_like and not obs:
+                faults.append(f"{me} saw {name(partner_like[0])} and never {other}'s tag {want}. Either {other} is wearing "
+                              f"the wrong tag, the tag list in Setup is wrong, or {me} and {other} were not partners here")
+            elif n_frames < th.min_frames:
+                redo.append(f"{me}'s clip gave only {n_frames} frames to look at, and {other}'s tag (id {want}) must be read "
+                            f"in {th.min_frames}. Record the full 5 seconds. If the clip was that long, too many frames "
+                            "are skipped: lower 'Use every Nth frame' in Setup (--step on the command line)")
             else:
+                seen = f" It did read {name(others[0][1])} in {others[0][0]} frames; that is not {other}'s tag." if others else ""
                 redo.append(f"{me} did not see {other}'s tag (id {want}) in enough frames: {len(obs)} of {n_frames}, "
-                            f"need {th.min_frames}. {HOW_TO_LOOK}")
+                            f"need {th.min_frames}. {HOW_TO_LOOK}{seen}")
         out_views[me] = d
     rep = {"schema": "duet.pair_pose/1", "tag_family": FAMILY_NAME, "tag_size_mm": float(size_mm),
            "views": out_views, "thresholds": dict(th.__dict__),

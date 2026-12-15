@@ -402,8 +402,9 @@ def test_someone_elses_tag_in_the_picture_is_not_a_wrong_tag(seen):
     # The partner's tag was seen, just not for long enough, while a person from another pair stood in view.
     fix, rep = outcome(view({"frames": 30, "tags": {51: fake_obs(9), 63: fake_obs(12)}}))
     assert fix == "redo" and not rep["measured"] and "did not see" in rep["reasons"][0]
-    # Only when the partner's own tag never shows at all is a different tag the supervisor's problem.
-    fix, rep = outcome(view({"frames": 30, "tags": {63: fake_obs(12)}}))
+    # Only when the partner's own tag never shows at all is a different tag the supervisor's problem,
+    # and then only a tag where the partner would be: straight ahead for at least half the clip.
+    fix, rep = outcome(view({"frames": 30, "tags": {63: fake_obs(15)}}))
     assert fix == "supervisor" and "never HB-0042's tag 51" in rep["reasons"][0]
 
 

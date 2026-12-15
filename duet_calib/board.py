@@ -49,7 +49,8 @@ class BoardSpec:
             raise ValueError(
                 f"A {self.squares_x}x{self.squares_y} board uses tag ids up to {top}, but only ids up to "
                 f"{BOARD_IDS.stop - 1} are kept for the board (higher ids are headband tags and the sync code). "
-                "Use fewer squares.")
+                "Use fewer squares, or the older ArUco markers, which have ids of their own "
+                "(dictionary DICT_5X5_250; --dictionary on the command line).")
         return board
 
     def with_measured_square(self, measured_square_mm: float) -> "BoardSpec":

@@ -43,7 +43,7 @@ Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, 
 
 Failures are split by who fixes them. A check that never saw the board is a **retry**: the worker redoes it, and it does not mark any hours as affected, because it measured nothing. A check that measured movement means **swap**: the headset leaves the floor for recalibration. After two retries in a row, the screen tells the worker to get the supervisor. Set the supervisor's name in Setup.
 
-The pose check splits the same way. The partner's tag was not in view for long enough: a **retry** (amber on the worker screen). Something a retry cannot fix goes to the **supervisor** on the Pairs page, and the worker screen stays as it is: a different tag where the partner's should be, a tag that is not the size Setup says, or a tag that is not flat. A different tag only counts when the partner's own tag was never seen at all, because people from other pairs walk through the picture. When one clip needs a retry and the other shows a fault, the supervisor gets it.
+The pose check splits the same way. The partner's tag was not in view for long enough: a **retry** (amber on the worker screen). Something a retry cannot fix goes to the **supervisor** on the Pairs page, and the worker screen stays as it is: a different tag where the partner's should be, a tag that is not the size Setup says, or a tag that is not flat. A different tag only counts when the partner's own tag was never seen at all and the other tag was where a partner stands (in view for at least half the clip, within about 30 degrees of straight ahead), because people from other pairs stand and walk in the picture. Any other tag leaves it a retry, and the reason names the tag that was seen. When one clip needs a retry and the other shows a fault, the supervisor gets it.
 
 **Upload names.** `<SERIAL>_<calib|check|sync|pose>[_<tag>]_<L|R|SBS>.mp4`, each with a `.ts.csv` sidecar. Example: `HB-0042_check_d2start_L.mp4`. A tag cannot contain underscores (this "tag" is the label in the file name, not the AprilTag on the headband). Two headsets whose sync clips share a tag are treated as a pair, and pose clips pair up the same way. A pose clip needs both cameras (`_L` and `_R`). If two pairs use the same tag, the dashboard separates them using pairs with a passing sync and the `pairs` setting (`[["HB-0041", "HB-0042"], ...]`), then by recording time; if it still cannot tell, the inbox says which tag is ambiguous. The fix is to give each pair its own tag (`d2start-1`, `d2start-2`) on every clip of that pair. Sync offsets are only compared (for clock drift) between syncs in the same boot of both headsets; after a restart the Pairs page shows no drift until two syncs exist in the new boot.
 
@@ -109,7 +109,8 @@ duetcal calibrate --board duet_board.json --measured-square-mm 29.9 --serial HB-
 # Quick drift check against the saved calibration (same input flags)
 duetcal check --calib HB-0042.calib.json --left ... --left-timestamps ... --right ... --right-timestamps ... --out check.json
 
-# Clock offset between the two headsets of a pair (uses each headset's left camera)
+# Clock offset between the two headsets of a pair (uses each headset's left camera).
+# The wall-clock lines of the two sidecars say which cycle of the code is right; --coarse-offset-s overrides them.
 duetcal sync --a HB-0041_L.mp4 --a-timestamps HB-0041_L.ts.csv \
              --b HB-0042_L.mp4 --b-timestamps HB-0042_L.ts.csv --out sync_start.json
 
@@ -157,7 +158,7 @@ With sidecars, frames are paired by time, a dropped frame is skipped and counted
 | "Move the board here" guidance | `CoverageTracker.add(det)`, `.fraction`, `.hint()` | coverage grid plus a plain-language next move |
 | Run the solve | `collect_views(...)` then `calibrate_stereo(...)` | `CalibResult` with `passed` and plain-language `reasons` |
 | Shift-start check | `quick_check(calib, views, size)` | dict with `passed`, `action`, `reasons`, drift numbers |
-| Pair sync | `read_codes(frames)` then `estimate_offset(...)` | `offset_ms`, `std_err_ms`, `bound_ms`, notes |
+| Pair sync | `read_codes(frames)` then `estimate_offset(...)` | `offset_ms`, `std_err_ms`, `bound_ms`, notes, `n_alignments`. Trust `offset_ms` only if `n_alignments` is 1 or `coarse_offset_s` was a real measurement, and with a real one check the offset lies within half a cycle of it; `jobs.build_sync_report` applies both rules |
 | Headband tag overlay | `TagDetector().detect(frame)` | `{tag id: 4 corners}` in print order |
 | Pair pose | `measure_tags(stereo_frames, calib, size_m)` then `pose_report(...)` | per view: `position_m`, `range_m`, direction, `measured_tag_mm`; per frame: `t_m`, `rvec` |
 
@@ -188,6 +189,8 @@ A calibration saved before the swap keeps working: every calibration file carrie
 
 A phone still showing the old sync page must be reloaded with the new one.
 
+Recordings made before the swap can be processed again without losing their result. A calibration that passed is re-run on the board named in its own report, whatever *Board spec file* says now. If a re-run sees no markers at all (an old sync clip, which this version cannot read) and the same recording passed before, the passing report is kept and the Inbox shows an error saying so.
+
 The dashboard keeps the list of which headset wears which tag (Setup, *Headband tags*). A headset gets the lowest free id the first time the dock uploads anything from it, and that id never changes by itself. Saving the form changes only the rows that were edited, and it refuses an id another headset already has. Clearing a row frees the id. If the list in `settings.json` is broken, or all 100 ids are used, the Setup page says so in red and pose checks stop with that message instead of guessing ids. `duetcal tags` on the command line numbers from 50 on its own, so with a dashboard print the sheet from Setup.
 
 ## How the pose check works
@@ -196,7 +199,7 @@ Both workers stand 0.5 to 1.5 m apart and look at each other's headsets for 5 se
 
 Three details matter.
 
-- **Corners are found by fitting each edge.** Ordinary corner refinement pulls the corners of a small blurred tag inwards, which made tags read about 1% too far. The edge fit removes that. It runs on a small cut-out around each tag, so it stays fast (about 8 ms per image).
+- **Corners are found by fitting each edge.** Ordinary corner refinement pulls the corners of a small blurred tag inwards, which made tags read about 1% too far. The edge fit removes that. It runs on a small cut-out around each tag, enlarged up to four times, so it stays fast (about 8 ms per image). Enlarging also enlarges blur, so on a soft picture the fit is tried again at each smaller enlargement before the tag is given up; the rough corners of the first pass are never used.
 - **Tilt is the weak part.** A small flat tag looks almost the same tilted either way. Both tilts are tried in both cameras and the best joint fit wins, but past about 2 m single frames can still flip. Use position first; treat tilt as a clip median.
 - **The tag's printed size is checked for free.** One camera only knows distance per unit of tag size; two cameras measure distance outright from the calibrated baseline. The ratio is the tag's real size, so a tag printed at 95% shows up as "measures 76.0 mm but Setup says 80 mm".
 
@@ -220,12 +223,13 @@ Tests render a fake 1920x1080 stereo headset (107 and 120 degree HFOV, real lens
 | Same, without timestamp sidecars | 60.00 mm | fails loudly and says frames are mismatched |
 | Headband tag (80 mm) at 1.0 m, 120 degree lens | known pose | position within 0.4 mm (median), 3.4 mm (worst of 16); tilt within 0.3 degree (median) |
 | Headband tag at 0.5 m / 1.5 m / 2.0 m | known pose | position within 0.1 mm / 1.3 mm / 4.0 mm (median) |
-| Tag corner drawn at an exactly known pixel | known | within 0.15 px (OpenCV's AprilTag refinement is half a pixel off; corrected) |
+| Same tag held level (rolled under 1 degree, tilted under 4; the rows above roll it up to 8 degrees) at 1.0 m / 1.5 m | known pose | less precise, because the tag's edges run along the pixel rows: position within 2.0 mm / 2.3 mm (median), 4.1 mm / 10.2 mm (worst of 20); measured tag size off by up to 1.3% / 2.3% (the limit is 3%). Not in the test suite |
+| Tag corner drawn at an exactly known whole pixel, 160 px tag | known | within 0.15 px (OpenCV's AprilTag refinement is half a pixel off; corrected). In the 3-D pictures above a level tag's corners read up to 0.35 px off at 1.0 m and 0.48 px at 1.5 m; rolled 5 degrees or more, 0.05 px (median) at 1.0 m |
 | 45 s sync clips, clocks 500 s apart, no wall-clock time | 500 000 ms | refused (three offsets fit); 500 000 ms within 5 ms once the wall-clock time is known, or with a 12 s clip |
 | Headband tag through mp4 compression (`duetcal demo`) | 0.900 m | 0.900 m; tag size measured 80.0 mm |
 | Tag printed 5% small (76 mm), Setup says 80 mm | 76.0 mm | measured 76.0 mm, flagged for the supervisor |
 | Printed tag sheet, rasterized at 300 dpi | 80.00 mm | 80.09 mm (one pixel), every id reads back upright |
-| Board and sync marker moved from ArUco to tag36h11 | same answers | baseline 60.02 mm vs 60.04 mm before; sync 2496.5 ms both |
+| Board and sync marker moved from ArUco to tag36h11 | same answers on sharp pictures | baseline 60.02 mm vs 60.04 mm before; sync 2496.5 ms both. On soft pictures the new markers give out sooner, because the same marker has more, smaller cells (board 8 across instead of 7, sync page 10 instead of 8). Board at 0.55 m, blur sigma 1.44 px: 21 of 70 corners per view, 41 before. Sync page 32 px wide, blur sigma 1.70 px: 9 of 40 codes read, 21 before. Not in the test suite |
 
 ## Not done yet (needs real hardware)
 
@@ -235,7 +239,7 @@ Tests render a fake 1920x1080 stereo headset (107 and 120 degree HFOV, real lens
 - **Tune the thresholds** in `Thresholds` and `CheckThresholds` using real units, ideally after the factory drop and heat test.
 - **Rolling shutter.** Keep the sync screen near the center of the view for both headsets.
 - **IMU-to-camera time alignment** is not covered here.
-- **Clock wrap.** The sync code repeats every 30.6 s (437 codes of 70 ms; it was 70 s with the old ArUco marker). A sync clip shorter than that needs no clock at all. A longer clip holds the same code twice, so the wall-clock times in the sidecars (or `--coarse-offset-s`) have to say which repeat is the right one, to within about 15 s. The headset RTC drifts under 1 s per day, so setting time over NTP at the dock is more than enough. A long clip with no wall-clock time is refused as a retry, because its offset could be wrong by a whole 30.6 s with nothing to show it. Keep the sync to the 10 s in the routine.
+- **Clock wrap.** The sync code repeats every 30.6 s (437 codes of 70 ms; it was 70 s with the old ArUco marker). No clock is needed only when the two looks at the screen together, from the first one starting to the last one stopping, fit inside one cycle, which is the 10 s routine done at the same time. It is not about how long each clip is. When the two looks together cover more than one cycle, several offsets fit, a cycle apart. When they do not overlap at all (one worker looked after the other), either no offset fits, which is a retry, or only a wrong one fits, a whole cycle or more out, and nothing in the codes shows it. The wall-clock times in the sidecars (or `--coarse-offset-s`) settle both, if they are right to within about 15 s: they pick the repeat, and a measured offset more than half a cycle away from them is refused as a retry. The headset RTC drifts under 1 s per day, so setting time over NTP at the dock is more than enough. With no wall-clock time, looks that cover more than one cycle are refused as a retry, but two looks one after the other can pass with an offset 30.6 s wrong, because they look the same as a good sync, so the sidecars need the wall-clock line. Keep the sync to the 10 s in the routine, both looking at the same time.
 - **Headband tags on a real headset.** Nothing here has seen a real printed tag. Check that an 80 mm tag fits the headband and stays flat, and that hair or a cap does not cover it.
 - **Tag-to-camera offset.** The pose check locates the partner's tag, not yet the partner's cameras (see above).
 - **Tune the pose limits** in `PoseThresholds` (frames needed, fit error, tag size tolerance) on real clips. The tag size check compares the two-camera distance with the one-camera distance, so cameras that have toed in look the same as a tag of the wrong size: 0.10 degree, the drift check's own limit, reads as 3% at 1 m, which is also the size limit. The message names both causes; the two limits need setting together on real headsets.

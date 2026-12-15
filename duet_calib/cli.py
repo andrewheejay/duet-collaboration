@@ -68,7 +68,11 @@ def _write(out, data):
 
 def cmd_board(a):
     spec = BoardSpec(a.squares_x, a.squares_y, a.square_mm, a.marker_mm, a.dictionary)
-    pdf = write_printable(spec, a.out, page=a.page)
+    try:
+        pdf = write_printable(spec, a.out, page=a.page)
+    except ValueError as err:
+        print(f"cannot write the board: {err}")
+        return 2
     spec.save(Path(a.out).with_suffix(".json"))
     print(f"wrote {pdf} and {Path(a.out).with_suffix('.json')}")
     print("Print at 100% / Actual size, check the 100 mm line, mount flat on foam board.")
@@ -127,13 +131,18 @@ def _mono_codes(video, sbs_flag, ts, fps):
 
 
 def cmd_sync(a):
+    from .fleet import boot_offset_s, read_sidecar_anchor
     ta, ca = _mono_codes(a.a, a.a_sbs, a.a_timestamps, a.a_fps)
     tb, cb = _mono_codes(a.b, a.b_sbs, a.b_timestamps, a.b_fps)
-    # Without --coarse-offset-s nothing says which cycle of the code is the right one, so long clips fail closed.
-    rep = build_sync_report(str(a.a), str(a.b), ta, ca, tb, cb, coarse=a.coarse_offset_s or 0.0, period_ms=a.period_ms,
-                            coarse_known=a.coarse_offset_s is not None)
-    from .fleet import boot_offset_s, read_sidecar_anchor
+    # Which cycle of the code is the right one? --coarse-offset-s says, else the wall-clock anchors in the two
+    # sidecars (as the dashboard does). With neither, clips that leave it open fail closed.
     anchors = [read_sidecar_anchor(Path(t)) if t else None for t in (a.a_timestamps, a.b_timestamps)]
+    coarse = a.coarse_offset_s
+    if coarse is None and all(anchors):
+        coarse = boot_offset_s(anchors[1]) - boot_offset_s(anchors[0])
+    rep = build_sync_report(str(a.a), str(a.b), ta, ca, tb, cb, coarse=coarse or 0.0, period_ms=a.period_ms,
+                            coarse_known=coarse is not None,
+                            no_clock="there is no wall-clock time in both sidecars and no --coarse-offset-s")
     rep["_meta"] = {"host_minus_wall_s": {rep["a"]: boot_offset_s(anchors[0]), rep["b"]: boot_offset_s(anchors[1])}}
     if rep["measured"]:
         print(f"headset B clock = headset A clock {rep['offset_ms']:+.1f} ms  (+/- {rep['std_err_ms']:.1f} ms, "
@@ -149,6 +158,14 @@ def cmd_sync(a):
 def cmd_tags(a):
     from .tags import write_tag_sheet
     serials = [s.upper() for s in a.serials]
+    if Path(a.out).suffix.lower() == ".json":
+        print(f"--out is the PDF sheet; the tag list is written next to it as {Path(a.out).name}, which would "
+              "overwrite it. Give --out a name ending in .pdf")
+        return 2
+    repeated = sorted({s for s in serials if serials.count(s) > 1})
+    if repeated:
+        print(f"each headset is listed once; repeated: {', '.join(repeated)}")
+        return 2
     if a.ids:
         if len(a.ids) != len(serials):
             print("give one --ids value per serial")
@@ -184,11 +201,17 @@ def cmd_pose(a):
     views = []
     for me, other in (("a", "b"), ("b", "a")):
         g = lambda k: getattr(a, f"{me}_{k}", None)
-        if not (g("left") or g("sbs")):
+        if not (g("left") or g("right") or g("sbs")):
             continue
         want = getattr(a, f"{other}_tag")
         if not g("calib") or want is None:
             print(f"headset {me.upper()}'s clip needs --{me}-calib and --{other}-tag (the tag its partner wears)")
+            return 2
+        if not (g("sbs") or (g("left") and g("right"))):
+            print(f"headset {me.upper()}'s clip needs both cameras: --{me}-left and --{me}-right, or --{me}-sbs")
+            return 2
+        if want not in HEADBAND_IDS:
+            print(f"--{other}-tag {want} is not a headband tag id ({HEADBAND_IDS.start} to {HEADBAND_IDS.stop - 1})")
             return 2
         cal = load_calibration(g("calib"))
         stats = PairingStats()
@@ -201,6 +224,11 @@ def cmd_pose(a):
     if not views:
         print("give at least headset A's clip: --a-calib, --a-left and --a-right (or --a-sbs), and --b-tag")
         return 2
+    if len(views) == 2 and views[0]["serial"] == views[1]["serial"]:
+        # One name for both would file the two clips as one view. Score both, under names that differ.
+        print(f"note: both calibrations carry the serial {views[0]['serial']}, so the two headsets are called "
+              "headset A and headset B here. Check that --a-calib and --b-calib are the right files.")
+        views[0]["serial"], views[1]["serial"] = "headset A", "headset B"
     if len(views) == 2:   # name each partner by the other clip's serial
         views[0]["sees"], views[1]["sees"] = views[1]["serial"], views[0]["serial"]
     rep = build_pose_report(views, a.tag_size_mm)
@@ -375,8 +403,10 @@ def main(argv=None) -> int:
         y.add_argument(f"--{who}-fps", type=float)
     y.add_argument("--period-ms", type=float, default=DEFAULT_PERIOD_MS)
     y.add_argument("--coarse-offset-s", type=float, default=None,
-                   help=f"rough t_B - t_A from device clocks (within +/-{wrap_s() / 2:.0f} s). Needed when a clip is "
-                        f"longer than one cycle of the code ({wrap_s():.0f} s); shorter clips do not need it")
+                   help=f"rough t_B - t_A from device clocks (within +/-{wrap_s() / 2:.0f} s). Default: from the "
+                        "wall-clock lines of the two timestamp sidecars, when both have one. With neither, the sync "
+                        "is refused unless the two looks at the screen together fit in one cycle of the code "
+                        f"({wrap_s():.0f} s), and looks that did not overlap cannot be caught")
     y.add_argument("--out", default="sync.json")
     y.set_defaults(fn=cmd_sync)
 

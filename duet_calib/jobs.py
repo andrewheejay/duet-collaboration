@@ -62,9 +62,31 @@ def stamp_action(rep: dict, kind: str) -> dict:
     return rep
 
 
-def _file_report(path_dir: Path, rid: str, rep: dict, store: Store) -> Path:
-    """Stamp the action from classify() and save. Every runner saves through here."""
+def _earlier_pass(path_dir: Path, rid: str) -> dict | None:
+    """The report already on file under this id, if it passed. A session keeps its id when
+    it is processed again (Rerun, or the inbox was copied and looks new), so this is what
+    a re-run is about to replace."""
+    try:
+        old = json.loads((path_dir / f"{rid}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return old if isinstance(old, dict) and old.get("passed") else None
+
+
+def _file_report(path_dir: Path, rid: str, rep: dict, store: Store, saw_nothing: str | None = None) -> Path:
+    """Stamp the action from classify() and save. Every runner saves through here.
+
+    ``saw_nothing``: set by the runner when the clip showed no marker at all, to what was
+    missing ("no board was seen ..."). On a first run that is an ordinary failed report.
+    On a re-run of a session that passed before it says nothing about the headsets, only
+    that this run could not read the clip (it was recorded with the markers in use before
+    the move to AprilTag, or a setting changed), so the passing report is kept and the job
+    ends as an error that says so."""
     stamp_action(rep, rep["_meta"]["kind"])
+    if saw_nothing and _earlier_pass(path_dir, rid) is not None:
+        raise JobError(f"{saw_nothing}, but this same recording passed when it was processed before, so the earlier "
+                       f"passing report ({rid}) was kept and nothing was changed. The clip most likely shows markers "
+                       "this run does not read: the sync page or the board from before the move to AprilTag")
     return store.save_report(path_dir, rid, rep)
 
 
@@ -80,18 +102,32 @@ def build_check_report(cal: dict, views, size, stats: PairingStats, serial=None)
     return stamp_action(rep, "check")
 
 
+def _decoded_fraction(codes) -> float:
+    """Share of frames with a sync code read. A clip that gave no frames at all is 0, not NaN."""
+    return float((codes >= 0).mean()) if len(codes) else 0.0
+
+
 def build_sync_report(a: str, b: str, ta, ca, tb, cb, coarse: float = 0.0, notes: list | None = None,
-                      period_ms: float | None = None, coarse_known: bool = True) -> dict:
+                      period_ms: float | None = None, coarse_known: bool = False,
+                      no_clock: str = "the sidecars carry no wall-clock time") -> dict:
     """The sync report from decoded sync codes. Pure, shared by the dashboard and the CLI.
     Recordings with no usable codes give a failed report ("redo"), never an exception.
 
     ``coarse_known``: is ``coarse`` a real measurement of the clock difference
-    (wall-clock anchors, or typed by a person)? If it is only an assumed 0 and
-    the clips are long enough for the code to repeat, the offset could be wrong
-    by a whole cycle with nothing to show it, so the report fails instead."""
+    (wall-clock anchors, or typed by a person)? The code repeats every cycle, so
+    an offset can be wrong by a whole cycle, and only a real ``coarse`` can tell:
+
+    - not known, and the two looks at the screen together cover more than one
+      cycle: several offsets fit and nothing says which, so the report fails
+      (``no_clock`` words the missing clock for whoever reads the reason);
+    - known, and the measured offset is more than half a cycle away from it:
+      the two looks did not overlap (one worker looked after the other) and
+      only a wrong cycle fitted, so the report fails.
+
+    Not known, with looks that do not overlap, cannot be told from a good sync."""
     notes = list(notes or [])
     rep = {"schema": "duet.headset_sync/1", "a": a, "b": b, "coarse_offset_s": coarse,
-           "decoded_fraction_a": float((ca >= 0).mean()), "decoded_fraction_b": float((cb >= 0).mean()),
+           "decoded_fraction_a": _decoded_fraction(ca), "decoded_fraction_b": _decoded_fraction(cb),
            "how_to_use": "t_B = t_A + offset_ms / 1000 (host clocks)"}
     kw = {} if period_ms is None else {"period_ms": period_ms}
     try:
@@ -106,15 +142,25 @@ def build_sync_report(a: str, b: str, ta, ca, tb, cb, coarse: float = 0.0, notes
         rep["notes"] = list(rep.get("notes", [])) + notes
         rep["measured"] = True
         cycle = wrap_s(**kw)
+        offset_s = r.offset_ms / 1000.0
         if r.n_alignments > 1 and not coarse_known:
             rep["passed"] = False
-            rep["reasons"] = [f"the sync clips are longer than one cycle of the code ({cycle:.0f} s) and carry no wall-clock "
-                              f"time, so this offset could be wrong by a whole cycle ({cycle:.1f} s). Record a short sync: "
-                              "look at the sync screen together for 10 s, then stop"]
+            rep["reasons"] = [f"the two sync clips together cover more than one cycle of the code ({cycle:.0f} s) and "
+                              f"{no_clock}, so this offset could be wrong by a whole cycle ({cycle:.1f} s): "
+                              f"{r.n_alignments} offsets fit. Record a short sync: look at the sync screen together "
+                              "for 10 s, then stop"]
+        elif coarse_known and abs(offset_s - coarse) > cycle / 2:
+            # Every offset the codes allow was tried and the nearest is still not near the clocks:
+            # the true one was not among them, so the two headsets never saw the same code change.
+            rep["passed"] = False
+            rep["reasons"] = [f"the sync codes put headset B's clock {offset_s:+.1f} s from headset A's, but the clocks "
+                              f"themselves say about {coarse:+.1f} s, more than half a cycle of the code ({cycle / 2:.0f} s) "
+                              "away. The two of you did not look at the sync screen at the same moment, or one headset's "
+                              f"wall clock is more than {cycle / 2:.0f} s wrong. Look at the sync screen together for 10 s"]
         else:
             if r.n_alignments > 1:
-                rep["notes"].append(f"the clips are longer than one cycle of the code ({cycle:.0f} s); the wall-clock "
-                                    f"times chose between {r.n_alignments} possible offsets {cycle:.1f} s apart")
+                rep["notes"].append(f"the two clips together cover more than one cycle of the code ({cycle:.0f} s); the "
+                                    f"wall-clock times chose between {r.n_alignments} possible offsets {cycle:.1f} s apart")
             rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
             rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
     return stamp_action(rep, "sync")
@@ -144,6 +190,11 @@ def _pairing(stats: PairingStats) -> dict:
     return stats.to_dict()
 
 
+def _no_board(views) -> str | None:
+    """For ``_file_report``: what to say when the board was in no stereo view at all."""
+    return None if views else "no board was seen in this clip"
+
+
 def _meta(session: Session, **extra) -> dict:
     return {"kind": session.kind, "session_key": session.key, "tag": session.tag,
             "recorded_utc": session.recorded_utc, "time_source": session.time_source,
@@ -154,7 +205,14 @@ def _meta(session: Session, **extra) -> dict:
 def run_calibration(session: Session, store: Store, settings: dict, progress) -> Path:
     serial = session.serials[0]
     f = session.files[serial]
-    spec = BoardSpec.load(settings["board_json"]) if settings.get("board_json") else BoardSpec()
+    rid = report_id("calib", session.recorded_utc, session.tag)
+    earlier = _earlier_pass(store.headset_dir(serial), rid)
+    if earlier and earlier.get("board"):
+        # A re-run of a recording that passed: the board in its report is the board in the clip,
+        # whatever "Board spec file" says today (the site may have moved to a new board since).
+        spec = BoardSpec.from_dict(earlier["board"])
+    else:
+        spec = BoardSpec.load(settings["board_json"]) if settings.get("board_json") else BoardSpec()
     if settings.get("measured_square_mm"):
         spec = spec.with_measured_square(float(settings["measured_square_mm"]))
     step = int(settings.get("step") or 3)
@@ -175,8 +233,7 @@ def run_calibration(session: Session, store: Store, settings: dict, progress) ->
     data.setdefault("reasons", res.reasons)
     data["pairing"] = _pairing(stats)
     data["_meta"] = _meta(session, measured_square_mm=settings.get("measured_square_mm"))
-    rid = report_id("calib", session.recorded_utc, session.tag)
-    return _file_report(store.headset_dir(serial), rid, data, store)
+    return _file_report(store.headset_dir(serial), rid, data, store, saw_nothing=_no_board(views))
 
 
 def run_check(session: Session, store: Store, settings: dict, progress) -> Path:
@@ -198,7 +255,8 @@ def run_check(session: Session, store: Store, settings: dict, progress) -> Path:
     progress("comparing against the saved calibration", 0.95)
     rep = build_check_report(cal, views, size, stats, serial=serial)
     rep["_meta"] = _meta(session, calibration_id=cal_id)
-    return _file_report(store.headset_dir(serial), report_id("check", session.recorded_utc, session.tag), rep, store)
+    return _file_report(store.headset_dir(serial), report_id("check", session.recorded_utc, session.tag), rep, store,
+                        saw_nothing=_no_board(views))
 
 
 def _codes(f: dict, progress, label: str, frac0: float):
@@ -229,36 +287,57 @@ def run_sync(session: Session, store: Store, settings: dict, progress) -> Path:
     if anc_a and anc_b:
         coarse = ((anc_b[1] - anc_b[0]) - (anc_a[1] - anc_a[0])) / 1e9
     else:
-        notes.append("no wall-clock anchors in the sidecars: only a sync clip shorter than one cycle of the code "
-                     f"({wrap_s():.0f} s) can be trusted")
+        notes.append("no wall-clock anchors in the sidecars: this offset is only right if the two of you looked at the "
+                     "sync screen at the same time, both looks together inside one cycle of the code "
+                     f"({wrap_s():.0f} s)")
     progress("matching code changes between the two headsets", 0.95)
     rep = build_sync_report(a, b, ta, ca, tb, cb, coarse=coarse, notes=notes, coarse_known=bool(anc_a and anc_b))
     rep["_meta"] = _meta(session, host_minus_wall_s={a: boot_offset_s(anc_a), b: boot_offset_s(anc_b)})
-    return _file_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep, store)
+    blind = not (ca >= 0).any() and not (cb >= 0).any()
+    return _file_report(store.pair_dir(a, b), report_id("sync", session.recorded_utc, session.tag), rep, store,
+                        saw_nothing="no sync code was read in either clip" if blind else None)
+
+
+POSE_MAX_STEP = 3   # a pose clip is 5 s long: thinned more than this, too few frames are left for the check
 
 
 def run_pose(session: Session, store: Store, settings: dict, progress) -> Path:
     """Where is each worker's head, seen from the partner's headset? Each headset's
     clip is searched for the partner's headband tag, using that headset's calibration."""
     a, b = session.serials
-    cals = {}
+    size_mm = float(settings["headband_tag_mm"])
+    rid = report_id("pose", session.recorded_utc, session.tag)
+    cals, too_early = {}, []
     for s in (a, b):
         cal_report = store.latest_passing_calibration(s, before_utc=session.recorded_utc)
-        if cal_report is None:
+        if cal_report is not None:
+            cals[s] = (cal_report["_meta"]["id"], load_calibration(store.report_path(s, cal_report["_meta"]["id"])))
+        elif store.latest_passing_calibration(s) is None:
             raise NotReady(f"{s} has no passing calibration from before this pose check yet. "
                            "It runs by itself once the calibration is processed.")
-        cals[s] = (cal_report["_meta"]["id"], load_calibration(store.report_path(s, cal_report["_meta"]["id"])))
+        else:
+            too_early.append(s)
+    if too_early:
+        # Calibrated, but only after this clip was recorded: no calibration will ever be "from before" it,
+        # so waiting would last for ever. Nothing can be measured, which is a redo: the workers do it again.
+        rep = build_pose_report([], size_mm)
+        rep["reasons"] = [f"this pose clip was recorded before {s} was calibrated, so it cannot be scored. "
+                          "Look at each other's headsets for 5 seconds again" for s in too_early]
+        rep.update(a=a, b=b)
+        rep["_meta"] = _meta(session, calibration_ids={s: c[0] for s, c in cals.items()})
+        return _file_report(store.pair_dir(a, b), rid, rep, store)
     tag_ids = store.tag_ids([a, b])
     if any(s not in tag_ids for s in (a, b)):
         raise ValueError(NO_FREE_ID + ", then press Rerun.")
-    size_mm = float(settings["headband_tag_mm"])
-    step = int(settings.get("step") or 3)
+    # "Use every Nth frame" is sized for the 2-minute calibration clip, so it is capped here.
+    step = min(int(settings.get("step") or 3), POSE_MAX_STEP)
     views = []
     for k, (me, other) in enumerate(((a, b), (b, a))):
         f = session.files[me]
         total = max(_frame_count(f.get("L") or f["SBS"]) // step, 1)
         stats = PairingStats()
         m = measure_tags(iter_stereo(**_stereo_kwargs(f), step=step, stats=stats), cals[me][1], size_mm / 1000.0,
+                         partner=tag_ids[other],
                          progress=lambda j, n, me=me, other=other, k=k, total=total: progress(
                              f"{me} looking for {other}'s tag: frame {j + 1} of ~{total}, seen in {n}",
                              (k + min((j + 1) / total, 1.0)) * 0.48))
@@ -267,7 +346,7 @@ def run_pose(session: Session, store: Store, settings: dict, progress) -> Path:
     rep = build_pose_report(views, size_mm, owners={i: s for s, i in tag_ids.items()})
     rep.update(a=a, b=b)
     rep["_meta"] = _meta(session, calibration_ids={s: cals[s][0] for s in (a, b)}, tag_ids={s: tag_ids[s] for s in (a, b)})
-    return _file_report(store.pair_dir(a, b), report_id("pose", session.recorded_utc, session.tag), rep, store)
+    return _file_report(store.pair_dir(a, b), rid, rep, store)
 
 
 RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync, "pose": run_pose}

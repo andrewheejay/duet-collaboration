@@ -217,10 +217,17 @@ def estimate_offset(
     It only resolves the wrap ambiguity of the code (it repeats every
     ``wrap_s()``, 30.6 s), so it needs to be right to within about +/-15 s.
 
-    The guess only matters when the recordings are long enough to hold the
-    same code twice. Then more than one alignment fits (``n_alignments`` > 1)
-    and the result is only as good as the guess: a caller with no real guess
-    must not trust it. Recordings shorter than one cycle have one alignment.
+    The guess is not needed only when the two looks at the screen TOGETHER,
+    from the first one starting to the last one stopping, fit inside one
+    cycle. That is about what was looked at, not how long each clip is:
+
+    - When the two looks together cover more than one cycle and overlap, more
+      than one alignment fits (``n_alignments`` > 1) and the result is only as
+      good as the guess: a caller with no real guess must not trust it.
+    - When they do not overlap at all (one worker looked after the other),
+      only a wrong alignment may fit, with ``n_alignments`` == 1 and an offset
+      a whole cycle or more out. Nothing in the codes shows that: a caller
+      with a real guess must compare the offset with it.
     """
     period_s = period_ms / 1000.0
     ua = unwrap_codes(ts_a, codes_a, period_s)
@@ -232,12 +239,16 @@ def estimate_offset(
 
     # Align the two numberings. Each wrap is CODE_MOD codes. Choose the shift
     # whose implied offset is closest to the coarse guess and has overlap.
+    # Every shift that lets the two recordings share a code is tried: a guess
+    # from the middles of the two recordings misses the true one when one
+    # headset watched the screen minutes longer than the other.
     a_keys = np.array(sorted(tra))
     b_keys = np.array(sorted(trb))
     best = None
     n_alignments = 0
-    k0 = int(round((np.median(a_keys) - np.median(b_keys)) / CODE_MOD))
-    for k in range(k0 - 3, k0 + 4):
+    k_first = int(np.ceil((a_keys[0] - b_keys[-1]) / CODE_MOD))
+    k_last = int(np.floor((a_keys[-1] - b_keys[0]) / CODE_MOD))
+    for k in range(k_first, k_last + 1):
         shift = k * CODE_MOD
         common = np.intersect1d(a_keys, b_keys + shift)
         if len(common) < 5:
