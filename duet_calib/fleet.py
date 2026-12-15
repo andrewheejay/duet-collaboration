@@ -58,7 +58,7 @@ NAME_RE = re.compile(
     r"^(?P<serial>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<kind>calib|check|sync|pose)(?:_(?P<tag>[A-Za-z0-9-]+))?_(?P<cam>L|R|SBS)$",
     re.IGNORECASE,
 )
-SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")   # \Z, not $: "$" also matches before a trailing newline
 # Every inbox-session state the backend can emit -> (pill tone, icon, label).
 # "done" is shown from the result (Pass/Fail). The dashboard renders from this
 # table (sent in /api/state), so a new state is added here, once.
@@ -99,10 +99,27 @@ def to_jsonable(o):
     raise TypeError(f"not JSON serializable: {type(o).__name__}")
 
 
-def write_json(path: Path, data) -> None:
+def not_finite(o, path: str = "") -> tuple[str, float] | None:
+    """Where the first NaN or infinity in ``o`` is, as ("views.HB-0041.range_m", nan), or None.
+    Python writes those as bare ``NaN`` / ``Infinity``, which is not JSON: a browser refuses the whole reply."""
+    if isinstance(o, float):
+        return None if math.isfinite(o) else (path, o)
+    if isinstance(o, dict):
+        hits = (not_finite(v, f"{path}.{k}" if path else str(k)) for k, v in o.items())
+    elif isinstance(o, (list, tuple)):
+        hits = (not_finite(v, f"{path}[{i}]") for i, v in enumerate(o))
+    elif hasattr(o, "tolist") or hasattr(o, "item"):       # numpy scalars and arrays, as to_jsonable writes them
+        return not_finite(to_jsonable(o), path)
+    else:
+        return None
+    return next((h for h in hits if h), None)
+
+
+def write_json(path: Path, data, allow_nan: bool = True) -> None:
+    text = json.dumps(data, indent=2, default=to_jsonable, allow_nan=allow_nan)   # before any file is touched
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, default=to_jsonable))
+    tmp.write_text(text)
     os.replace(tmp, path)  # atomic, so the UI never reads half a file
 
 
@@ -307,6 +324,7 @@ DEFAULT_SETTINGS = {
     "supervisor_name": "",            # shown to workers: "give this one to <name>"
     "headband_tag_mm": DEFAULT_TAG_MM,  # caliper reading of the black square of a printed headband tag
     "headband_tags": {},              # {"HB-0041": 50, ...}: which AprilTag id each headset wears
+    "headband_tags_cleared": [],      # ["HB-0007", ...]: ids cleared on Setup; these get no id until one is typed
 }
 
 
@@ -325,6 +343,7 @@ SETTINGS_SCHEMA = {
     "pairs": ("pairs", None, None, False),
     "headband_tag_mm": ("float", 10, 500, False),
     "headband_tags": ("tagmap", None, None, False),
+    "headband_tags_cleared": ("serials", None, None, False),
 }
 assert SETTINGS_SCHEMA.keys() == DEFAULT_SETTINGS.keys()
 
@@ -344,7 +363,7 @@ def check_setting(key: str, value):
             raise ValueError(f"{label} must be a number")
         try:
             v = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):   # OverflowError: an integer too big for a float
             raise ValueError(f"{label} must be a number") from None
         if not math.isfinite(v) or (kind == "int" and v != int(v)):
             raise ValueError(f"{label} must be {'a whole number' if kind == 'int' else 'a finite number'}")
@@ -372,8 +391,9 @@ def check_setting(key: str, value):
         for serial, tag_id in value.items():
             if not (isinstance(serial, str) and SERIAL_RE.match(serial)):
                 raise ValueError(f"{label}: {serial!r} is not a headset serial")
-            if isinstance(tag_id, bool) or not isinstance(tag_id, (int, float)) or not math.isfinite(tag_id) \
-                    or tag_id != int(tag_id) or int(tag_id) not in HEADBAND_IDS:
+            # Whole-number test without float(): an integer of 309 digits or more cannot be turned into one.
+            if isinstance(tag_id, bool) or not isinstance(tag_id, (int, float)) \
+                    or (isinstance(tag_id, float) and not tag_id.is_integer()) or int(tag_id) not in HEADBAND_IDS:
                 raise ValueError(f"{label}: {serial} needs a whole tag id from {HEADBAND_IDS.start} to {HEADBAND_IDS.stop - 1}")
             out[serial.upper()] = int(tag_id)
         wearers: dict[int, list[str]] = {}
@@ -384,6 +404,13 @@ def check_setting(key: str, value):
                 raise ValueError(f"{label}: tag id {tag_id} is given to both {who[0]} and {who[1]}; "
                                  "two headsets cannot wear the same tag id")
         return out
+    if kind == "serials":
+        if not isinstance(value, list):
+            raise ValueError(f"{label} must be a list of headset serials")
+        for serial in value:
+            if not (isinstance(serial, str) and SERIAL_RE.match(serial)):
+                raise ValueError(f"{label}: {serial!r} is not a headset serial")
+        return sorted({serial.upper() for serial in value})
     if kind == "enum":
         if value not in lo:
             raise ValueError(f"{label} must be one of {', '.join(lo)}")
@@ -410,72 +437,124 @@ class Store:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._parsed: dict[Path, dict[str, tuple]] = {}   # report folder -> {file name: (file signature, parsed report)}
+        self._warned: dict[str, dict[str, str]] = {}      # what _warn_once has already said
+
+    def _warn_once(self, group: str, problems: dict[str, str]) -> None:
+        """Log a problem when it appears or its text changes, not on every read:
+        each open screen polls every 2 s, and one bad entry would bury every
+        other line of the log. ``problems`` is everything wrong in ``group``
+        right now, so one that goes away and comes back is logged again."""
+        said = self._warned.get(group, {})
+        for key, text in problems.items():
+            if said.get(key) != text:
+                log.warning("%s", text)
+        if problems:
+            self._warned[group] = problems
+        else:
+            self._warned.pop(group, None)
 
     # settings ---------------------------------------------------------
+    def _settings_on_file(self) -> dict:
+        """settings.json as it is on file, unchecked ({} when there is none yet).
+        Raises ValueError when it cannot be read or is not a JSON object."""
+        p = self.root / "settings.json"
+        try:
+            raw = json.loads(p.read_text()) if p.exists() else {}
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{p.name} cannot be read ({e})") from None
+        if not isinstance(raw, dict):
+            raise ValueError(f"{p.name} cannot be read (it is not a JSON object)")
+        return raw
+
     def settings(self) -> dict:
         """Defaults overlaid with settings.json. Every value goes through the
         same schema as a write, so a hand-edited or old file can never hand a
         consumer a value of the wrong type: a bad entry falls back to its default."""
-        p = self.root / "settings.json"
         s = dict(DEFAULT_SETTINGS)
+        problems = {}
         try:
-            raw = json.loads(p.read_text()) if p.exists() else {}
-            if not isinstance(raw, dict):
-                raise ValueError("not a JSON object")
-        except (OSError, ValueError) as e:
-            log.warning("ignoring unreadable %s: %s", p, e)
-            return s
+            raw = self._settings_on_file()
+        except ValueError as e:
+            raw = {}
+            problems["the file"] = f"{e}; using the default settings"
         for k, v in raw.items():
             if k not in DEFAULT_SETTINGS:
                 continue
             try:
                 s[k] = check_setting(k, v)
             except ValueError as e:
-                log.warning("settings.json: %s; using the default %r", e, DEFAULT_SETTINGS[k])
+                problems[k] = f"settings.json: {e}; using the default {DEFAULT_SETTINGS[k]!r}"
+        self._warn_once("settings", problems)
         return s
 
     def update_settings(self, changes: dict) -> dict:
+        """Save some settings. Only the keys in ``changes`` are rewritten in
+        settings.json: every other entry stays as it is on file, valid or not,
+        so saving one thing can never erase another. (A headband tag list that
+        is not valid stays on file, flagged, until it is repaired; it is never
+        swapped for an empty one that the next poll would fill with new ids.)
+
+        All or nothing: a value that is not valid, or a file that cannot be
+        read, raises ValueError and nothing is written."""
         with self.lock:
+            try:
+                raw = self._settings_on_file()
+            except ValueError as e:
+                raise ValueError(f"{e}, so nothing was saved. Correct that file by hand: the dashboard "
+                                 "does not overwrite a settings file it cannot read") from None
             changes = dict(changes)
             tags = changes.get("headband_tags")
             if isinstance(tags, dict):
                 # The form a person saves can be older than the list on file (new headsets
-                # get ids by themselves), so its entries are merged into the list, never
-                # swapped for it. An empty id takes that headset off the list.
-                merged = dict(self.settings()["headband_tags"])
+                # get ids by themselves), so its rows are merged into the entries on file,
+                # never swapped for them. An empty id takes that headset off the list, and
+                # the headset is remembered as cleared so no poll hands it an id again.
+                on_file, was = raw.get("headband_tags"), raw.get("headband_tags_cleared")
+                merged = {k.upper(): v for k, v in on_file.items()} if isinstance(on_file, dict) else {}
+                cleared = {x.upper() for x in was if isinstance(x, str) and SERIAL_RE.match(x)} if isinstance(was, list) else set()
                 for serial, tag_id in tags.items():
                     key = serial.upper() if isinstance(serial, str) else serial
                     if tag_id is None or tag_id == "":
                         merged.pop(key, None)
+                        if isinstance(key, str) and SERIAL_RE.match(key):
+                            cleared.add(key)
                     else:
                         merged[key] = tag_id
+                        cleared.discard(key)
                 changes["headband_tags"] = merged
+                changes.setdefault("headband_tags_cleared", sorted(cleared))
             clean = {k: check_setting(k, v) for k, v in changes.items()}   # all or nothing
-            s = self.settings()
-            s.update(clean)
-            write_json(self.root / "settings.json", s)
-            return s
+            raw.update(clean)               # only these entries change; the rest of the file stays as it is
+            write_json(self.root / "settings.json", raw)
+            return self.settings()
 
     def tag_ids(self, serials=()) -> dict[str, int]:
         """Which headband tag id each headset wears. A serial not on file yet
         gets the lowest free id, and that is saved at once, so the printed
-        sheet, the pose check and the Setup page can never disagree.
+        sheet, the pose check and the Setup page can never disagree. A headset
+        whose id was cleared on the Setup page gets none until someone types one.
 
         Raises ValueError when the list on file cannot be read or is not valid.
         Ids are never made up around a broken list, because two callers would
-        make up different ones; saving the tag list on the Setup page repairs
-        it. A serial is absent from the result when no id is free."""
+        make up different ones; a list that is not valid is repaired on the
+        Setup page, a file that cannot be read by hand. A serial is absent from
+        the result when it was cleared or no id is free."""
         p = self.root / "settings.json"
         with self.lock:
             try:
-                raw = json.loads(p.read_text()) if p.exists() else {}
-                if not isinstance(raw, dict):
-                    raise ValueError("not a JSON object")
+                raw = self._settings_on_file()
+            except ValueError as e:
+                raise ValueError(f"the headband tag list cannot be used: {e}. Correct that file by hand; "
+                                 "the Setup page cannot save anything until it can be read") from None
+            try:
                 current = check_setting("headband_tags", raw.get("headband_tags", {}))
-            except (OSError, ValueError) as e:
-                raise ValueError(f"the headband tag list in {p.name} cannot be used ({e}). "
-                                 "Save the tag list on the Setup page to repair it") from None
-            wanted = assign_tags(current, [s.upper() for s in serials])
+                cleared = check_setting("headband_tags_cleared", raw.get("headband_tags_cleared", []))
+            except ValueError as e:
+                raise ValueError(f"the headband tag list in {p.name} cannot be used ({e}). On the Setup page, type the right "
+                                 "id for the headset named here and save (the other ids on file are kept), or correct the "
+                                 "file by hand") from None
+            wanted = assign_tags(current, [s.upper() for s in serials if s.upper() not in cleared])
             if wanted != current:
                 raw["headband_tags"] = wanted   # only this entry changes; the rest of the file stays as it is
                 write_json(p, raw)
@@ -504,38 +583,84 @@ class Store:
         return self.root / "pairs" / f"{a}__{b}"
 
     def save_report(self, folder: Path, rid: str, data: dict) -> Path:
+        """File a report. One that holds NaN or infinity is refused (ValueError,
+        nothing written): a measurement that came out as "not a number" is not a
+        result, and that one file would stop every screen from reading the state."""
+        bad = not_finite(data)
+        if bad:
+            raise ValueError(f"the measurement gave a value that is not a number ({bad[0]} = {bad[1]}), "
+                             "so no report was saved. Record this clip again")
         with self.lock:
             p = folder / f"{rid}.json"
-            write_json(p, data)
+            write_json(p, data, allow_nan=False)
             return p
 
     def _json_files(self, d: Path) -> list[dict]:
         """Every report file in a folder. Non-reports (hidden files, other
         extensions) are ignored. An unreadable ``*.json`` is NOT ignored: it may
         be a failing check, so it comes back as a placeholder with
-        ``_meta.kind == "unreadable"`` that makes ``windows`` fail closed."""
-        out = []
+        ``_meta.kind == "unreadable"`` that makes ``windows`` fail closed.
+
+        A file is parsed once and kept until its time, size or inode changes.
+        Every open screen asks for the state every 2 s and the inbox is scanned
+        every 5 s; parsing months of reports each time is what made the screens
+        fall behind. The per-frame list, most of a pose or check report, is not
+        kept: it stays in the file, and nothing that reads reports through the
+        store uses it. Each caller gets its own top level and ``_meta``; treat
+        what is nested deeper as read-only."""
+        old, new, out, problems = self._parsed.get(d, {}), {}, [], {}
         for p in sorted(d.glob("*.json")):
             if p.name.startswith("."):
                 continue
             try:
-                r = json.loads(p.read_text())
-                if not isinstance(r, dict) or not isinstance(r.setdefault("_meta", {}), dict):
-                    raise ValueError("not a report")
-            except (OSError, ValueError) as e:
-                log.warning("unreadable report %s: %s", p, e)
+                st = p.stat()
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)   # inode: a report is replaced by a new file, even within one clock tick
+            except OSError:
+                sig = None                                      # it just went away: the read below says so
+            hit = old.get(p.name)
+            if sig is None or hit is None or hit[0] != sig:
+                try:
+                    r = json.loads(p.read_text())
+                    if not isinstance(r, dict) or not isinstance(r.setdefault("_meta", {}), dict):
+                        raise ValueError("not a report")
+                    if isinstance(r.get("frames"), (list, dict)):
+                        del r["frames"]
+                    hit = (sig, r)
+                except ValueError as e:     # what is in the file is wrong, and stays wrong until the file changes
+                    hit = (sig, str(e))
+                except OSError as e:        # it could not be opened this time: try again on the next read
+                    hit = (None, str(e))
+            if hit[0] is not None:
+                new[p.name] = hit
+            r = hit[1]                      # the report, or why it could not be read
+            if isinstance(r, str):
+                problems[p.name] = f"unreadable report {p}: {r}"
                 out.append({"_meta": {"id": p.stem, "kind": UNREADABLE, "recorded_utc": ""},
-                            "passed": False, UNREADABLE: f"{p.name} ({e})"})
-                continue
-            r["_meta"]["id"] = p.stem
-            out.append(r)
+                            "passed": False, UNREADABLE: f"{p.name} ({r})"})
+            else:
+                out.append({**r, "_meta": {**r["_meta"], "id": p.stem}})
+        if new:
+            self._parsed[d] = new
+        else:
+            self._parsed.pop(d, None)
+        self._warn_once(f"reports in {d}", problems)
         return out
+
+    def _forget(self, parent: Path, present) -> None:
+        """Drop what is remembered about report folders under ``parent`` that are no longer there."""
+        for d in [k for k in list(self._parsed) if k.parent == parent and k not in present]:
+            self._parsed.pop(d, None)
+            self._warned.pop(f"reports in {d}", None)
+
+    def cached_reports(self) -> int:
+        """How many report files are held in memory (one per file on disk, never more)."""
+        return sum(len(files) for files in list(self._parsed.values()))
 
     def serials(self) -> list[str]:
         d = self.root / "headsets"
-        if not d.exists():
-            return []
-        return sorted(p.name for p in d.iterdir() if p.is_dir() and SERIAL_RE.match(p.name))
+        found = sorted(p.name for p in d.iterdir() if p.is_dir() and SERIAL_RE.match(p.name)) if d.exists() else []
+        self._forget(d, {d / name for name in found})
+        return found
 
     def reports(self, serial: str) -> list[dict]:
         d = self.headset_dir(serial)
@@ -554,14 +679,13 @@ class Store:
 
     def pairs(self) -> list[dict]:
         d = self.root / "pairs"
-        if not d.exists():
-            return []
-        out = []
-        for pd in sorted(d.iterdir()):
+        out, kept, problems = [], set(), {}
+        for pd in sorted(d.iterdir()) if d.exists() else []:
             a, sep, b = pd.name.partition("__")
             if not (pd.is_dir() and sep and SERIAL_RE.match(a) and SERIAL_RE.match(b)):
-                log.warning("skipping %s: not a pair folder", pd)
+                problems[pd.name] = f"skipping {pd}: not a pair folder"
                 continue
+            kept.add(pd)
             files = self._json_files(pd)
             good = sorted((r for r in files if r["_meta"].get("kind") != UNREADABLE),
                           key=lambda r: r["_meta"].get("recorded_utc", ""))
@@ -570,10 +694,12 @@ class Store:
             try:
                 drift = pair_drift(syncs)
             except Exception as e:   # one malformed report must not hide every pair
-                log.warning("cannot compute drift for %s: %s", pd.name, e)
+                problems[pd.name] = f"cannot compute drift for {pd.name}: {e}"
                 drift = []
             out.append({"a": a, "b": b, "syncs": syncs, "poses": poses, "drift": drift,
                         "unreadable": [r[UNREADABLE] for r in files if r["_meta"].get("kind") == UNREADABLE]})
+        self._warn_once("pairs", problems)
+        self._forget(d, kept)
         return out
 
     def latest_passing_calibration(self, serial: str, before_utc: str | None = None) -> dict | None:

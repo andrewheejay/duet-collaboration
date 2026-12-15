@@ -361,6 +361,12 @@ function poseTable(p) {
     <th class="num" data-tip="${esc("Each headband tag's black square as measured by the partner's two cameras. It should match the size in Setup.")}">Tag size seen</th><th>Notes</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
+function unreadableReports(p) {
+  // Report files in this pair's folder that could not be read (a power cut, a partial copy, a hand edit).
+  // Their results are in neither table and the worker screen cannot see them, so say so here.
+  return (p.unreadable || []).map((f) => `<p class="bad-mark small">Report file ${esc(f)} could not be read. Its result is not shown below; do that sync or pose check again.</p>`).join("");
+}
+
 function viewPairs() {
   const ps = STATE.pairs;
   const pending = STATE.sessions.filter((s) => (s.kind === "sync" || s.kind === "pose") && s.state !== "done");
@@ -380,6 +386,7 @@ function viewPairs() {
     const apart = ranges.length ? ranges.reduce((x, y) => x + y, 0) / ranges.length : null;
     return `<div class="card"><div class="row" style="justify-content:space-between"><h2 class="mono" style="margin:0">${esc(p.a)} + ${esc(p.b)}</h2>
       ${last ? pill("good", "check", "Synced " + ago(last._meta.recorded_utc)) : pill("critical", "x", "No good sync")}</div>
+      ${unreadableReports(p)}
       <div class="strip" style="grid-template-columns:repeat(4,1fr);margin:14px 0">
         <div class="stat"><div class="muted small">Offset (B − A)</div><div class="v">${last ? fmt(last.offset_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
         <div class="stat"><div class="muted small">Uncertainty</div><div class="v">${last ? "± " + fmt(last.std_err_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
@@ -451,7 +458,7 @@ function tagCard(tags, known, problem) {
   // Every headset the dashboard knows, with or without an id, so a broken or full list can be repaired here.
   const serials = [...new Set([...Object.keys(tags), ...known.map((x) => x.toUpperCase())])].sort();
   return `<form class="card" id="tagform"><h2>Headband tags</h2>
-    <p class="small muted" style="margin-top:-6px">Each headset wears one AprilTag (family tag36h11) so its partner's cameras can see where it is. A new headset gets the next free id by itself. Change an id only if the tag glued to that headset is a different one. Clear an id to free it for a headset that is gone.</p>
+    <p class="small muted" style="margin-top:-6px">Each headset wears one AprilTag (family tag36h11) so its partner's cameras can see where it is. A new headset gets the next free id by itself. Change an id only if the tag glued to that headset is a different one. Clear an id to free it for a headset that is gone; a cleared headset gets no id again until you type one.</p>
     ${problem ? `<p class="bad-mark small" id="tagproblem">${esc(problem)}</p>` : ""}
     ${serials.length ? `<table><thead><tr><th>Headset</th><th>Tag id (50 to 149)</th></tr></thead><tbody>
       ${serials.map((x) => `<tr><td class="mono">${esc(x)}</td><td><input type="number" min="50" max="149" step="1" name="${esc(x)}" value="${esc(tags[x])}" data-was="${esc(tags[x])}" style="width:90px"></td></tr>`).join("")}
@@ -464,14 +471,22 @@ document.addEventListener("submit", async (e) => {
     e.preventDefault();
     // Only what the person changed is sent, and the server merges it into the list on file:
     // this form may be older than the list. An emptied field takes the headset off the list.
-    const tags = {};
+    // While the list has a problem every filled-in row is sent as well, but never a row that
+    // was drawn blank and left blank: that would clear an id the form simply does not show.
+    const tags = {}, sent = [];
     for (const el of e.target.querySelectorAll("input[name]")) {
       const v = el.value.trim();
-      if (v !== el.dataset.was || STATE.tag_problem) tags[el.name] = v === "" ? null : Number(v);
+      if (v !== el.dataset.was || (STATE.tag_problem && v !== "")) {
+        tags[el.name] = v === "" ? null : Number(v);
+        sent.push([el, v]);
+      }
     }
-    if (!Object.keys(tags).length) { toast("No tag ids changed"); return; }
+    if (!sent.length) { toast("No tag ids changed"); return; }
     try {
       await api("/api/settings", { method: "POST", body: JSON.stringify({ headband_tags: tags }) });
+      // This form is not redrawn while the cursor is in it, so note here what is now on file.
+      // Without this, changing an id back to what it was before is taken for "nothing changed".
+      for (const [el, v] of sent) el.dataset.was = v;
       toast("Tag ids saved");
       refresh();
     } catch (err) {
@@ -524,15 +539,33 @@ function render() {
   document.title = route.name === "headset" ? `${route.serial} · Duet calibration` : "Duet calibration";
 }
 
+// A refresh that gets no answer at all is given up after this long, so that one
+// lost request cannot stop the 2 s poll below for good.
+const POLL_GIVE_UP_MS = 30000;
+let refreshing = 0;   // refreshes that are still unanswered
+
 async function refresh() {
+  refreshing++;
+  const ctl = new AbortController();
+  const giveUp = setTimeout(() => ctl.abort(), POLL_GIVE_UP_MS);
   try {
-    STATE = await api("/api/state");
-    if (route.name === "headset") headsetCache[route.serial] = await api(`/api/headsets/${encodeURIComponent(route.serial)}`);
+    const state = await api("/api/state", { signal: ctl.signal });
+    if (ctl.signal.aborted) throw new Error("no answer");   // given up while the answer was still arriving
+    STATE = state;
+    if (route.name === "headset") {
+      const serial = route.serial;
+      const detail = await api(`/api/headsets/${encodeURIComponent(serial)}`, { signal: ctl.signal });
+      if (ctl.signal.aborted) throw new Error("no answer");
+      headsetCache[serial] = detail;
+    }
     $("#conn").className = "conn";
     $("#conn").textContent = "live";
   } catch (e) {
     $("#conn").className = "conn down";
     $("#conn").textContent = "dashboard server not reachable";
+  } finally {
+    clearTimeout(giveUp);
+    refreshing--;
   }
   render();
 }
@@ -545,4 +578,6 @@ window.addEventListener("hashchange", () => {
 });
 route = parseRoute();
 refresh();
-setInterval(refresh, 2000);
+// The poll skips a turn while an earlier refresh is unanswered: on a slow server, asking
+// again every 2 s only stacks requests up and makes every answer later.
+setInterval(() => { if (!refreshing) refresh(); }, 2000);

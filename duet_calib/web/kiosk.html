@@ -58,6 +58,8 @@ const ORDER = { stop: 0, redo: 1, busy: 2, go: 3 };
 const only = (new URLSearchParams(location.search).get("serials") || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 let last = {}, lastOk = Date.now(), audio = null;
+let waiting = false;            // the last request for the state is still unanswered
+const GIVE_UP_MS = 30000;       // a request with no answer at all is given up, so the next tick can ask again
 
 if (only.length) document.getElementById("station").textContent = "Dock: " + only.join(", ");
 const station = new URLSearchParams(location.search).get("station");
@@ -83,8 +85,14 @@ function chime(tone) {
 
 async function tick() {
   document.getElementById("clock").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  // Skip this turn while the last request is unanswered: on a slow server, asking again
+  // every 2 s only stacks requests up and makes every answer later.
+  if (waiting) return;
+  waiting = true;
+  const ctl = new AbortController();
+  const giveUp = setTimeout(() => ctl.abort(), GIVE_UP_MS);
   try {
-    const r = await fetch("/api/state", { cache: "no-store" });
+    const r = await fetch("/api/state", { cache: "no-store", signal: ctl.signal });
     if (!r.ok) throw new Error();
     const st = await r.json();
     lastOk = Date.now();
@@ -106,6 +114,9 @@ async function tick() {
     }
   } catch (e) {
     if (Date.now() - lastOk > 10000) document.getElementById("offline").hidden = false;
+  } finally {
+    clearTimeout(giveUp);
+    waiting = false;
   }
 }
 tick();

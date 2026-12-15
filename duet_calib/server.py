@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -26,8 +27,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .fleet import (SESSION_STATES, UNREADABLE, Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable, utcnow, windows,
-                    worker_state)
+from .fleet import (PAIR_KINDS, SESSION_STATES, UNREADABLE, Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable,
+                    utcnow, windows, worker_state)
 from .jobs import Processor
 from .tagplan import DEFAULT_TAG_MM, NO_FREE_ID
 
@@ -44,28 +45,37 @@ class App:
         self.proc = Processor(self.store, self.inbox)
 
     # views ---------------------------------------------------------------
-    def pending_for(self, serial: str, sessions: list[dict], last_report: str, settings: dict) -> list[dict]:
+    def pending_for(self, serial: str, sessions: list[dict], last_report: str, settings: dict,
+                    pairs: list[dict] | tuple = ()) -> list[dict]:
         """This headset's unprocessed uploads: the one definition of "pending"
         shared by the dashboard, the detail page and the kiosk.
 
+        An upload that could not be processed ("error") stays until a LATER
+        report of the same kind shows it was done again. For a calibration or a
+        check that is the headset's own newest report (``last_report``). For a
+        sync or a pose check it is the newest sync, or pose, report in that
+        pair's folder (``pairs`` is ``Store.pairs()``): a board check recorded
+        after a pose clip does not redo the pose check, so it must not hide it.
+
         An incomplete session (one clip still missing) is judged on two things:
           - touched within STALL_AFTER_S: still uploading, so it stays "incomplete" (busy);
-          - untouched longer and NEWER than the headset's last report: "stalled"
+          - untouched longer and NEWER than that last report: "stalled"
             (a problem to surface, never a spinner);
-          - untouched longer and OLDER than the last report: superseded, skipped,
+          - untouched longer and OLDER than that last report: superseded, skipped,
             exactly like a superseded error."""
         now = utcnow().timestamp()
         out = []
         for s in sessions:
             if serial not in s["serials"] or s["state"] == "done":
                 continue
-            if s["state"] == "error" and s["recorded_utc"] < last_report:
-                continue                                    # superseded by a later report
             if s["state"] == "new" and not settings.get("auto_process"):
                 continue                                    # "new" only moves when auto is on
-            if s["state"] == "incomplete" and now - _last_touch(s, now) > STALL_AFTER_S:
-                if s["recorded_utc"] < last_report:
-                    continue                                # abandoned and superseded
+            stalled = s["state"] == "incomplete" and now - _last_touch(s, now) > STALL_AFTER_S
+            if s["state"] == "error" or stalled:
+                redone = _last_pair_report(pairs, serial, s) if s.get("kind") in PAIR_KINDS else last_report
+                if s["recorded_utc"] < redone:
+                    continue                                # superseded by a later report of its kind
+            if stalled:
                 s = {**s, "state": "stalled"}
             out.append(s)
         return out
@@ -77,7 +87,7 @@ class App:
         sessions = self.proc.snapshot() if sessions is None else sessions
         pairs = self.store.pairs() if pairs is None else pairs
         last_report = _last_report(reps)
-        pending = self.pending_for(serial, sessions, last_report, settings)
+        pending = self.pending_for(serial, sessions, last_report, settings, pairs)
         # A failed sync (or pose check) only matters while it is the latest one and still recent.
         def latest(kind):
             best = None
@@ -115,19 +125,23 @@ class App:
         sessions = self.proc.snapshot()
         pairs = self.store.pairs()
         serials = self.known_serials(sessions)
-        tag_problem = None
+        tag_problem, ids = None, None
         try:
             ids = self.store.tag_ids(serials)   # a headset seen for the first time gets its headband tag id here
-            without = sorted(s for s in serials if s.upper() not in ids)
-            if without:
-                tag_problem = f"{NO_FREE_ID}. Without a tag id: {', '.join(without)}."
         except (ValueError, OSError) as e:      # a broken or read-only settings file must not take the dashboard down
             tag_problem = f"{e}."
+        settings = self.store.settings()        # read after tag_ids, so an id handed out just now is in it
+        if ids is not None:
+            # A headset whose id was cleared on Setup has none on purpose: not a problem to report.
+            cleared = set(settings["headband_tags_cleared"])
+            without = sorted(s for s in serials if s.upper() not in ids and s.upper() not in cleared)
+            if without:
+                tag_problem = f"{NO_FREE_ID}. Without a tag id: {', '.join(without)}."
         return {
             "tag_problem": tag_problem,
             "now": iso(utcnow()),
             "inbox": str(self.inbox),
-            "settings": self.store.settings(),
+            "settings": settings,
             "session_states": SESSION_STATES,
             "headsets": [self.headset_summary(s, sessions, pairs) for s in sorted(serials)],
             "sessions": sessions,
@@ -145,12 +159,25 @@ class App:
             "status": headset_status(reps, settings["check_due_hours"]),
             "windows": windows(reps),
             "reports": [_slim(r) for r in reps if r["_meta"].get("kind") != UNREADABLE],
-            "pending": self.pending_for(serial, self.proc.snapshot(), last_report, settings),
+            "pending": self.pending_for(serial, self.proc.snapshot(), last_report, settings, self.store.pairs()),
         }
 
 
 def _last_report(reps: list[dict]) -> str:
     return max((r["_meta"]["recorded_utc"] for r in reps if r["_meta"].get("kind") != UNREADABLE), default="")
+
+
+def _last_pair_report(pairs, serial: str, s: dict) -> str:
+    """When the newest report that redoes pair session ``s`` (a sync or a pose
+    check) was recorded, "" if there is none. It is looked for in the session's
+    own pair folder. A session that does not name exactly two headsets (the
+    partner's clip never came, or the pairs could not be told apart) has no
+    folder yet, so any pair this headset is in counts."""
+    key = "poses" if s["kind"] == "pose" else "syncs"
+    both = set(s["serials"]) if len(s["serials"]) == 2 else None
+    return max((r["_meta"].get("recorded_utc", "") for p in pairs
+                if serial in (p["a"], p["b"]) and (both is None or {p["a"], p["b"]} == both)
+                for r in p[key]), default="")
 
 
 def _last_touch(s: dict, default: float) -> float:
@@ -173,6 +200,29 @@ def _slim(r: dict) -> dict:
     if "stereo" in out:
         out["stereo"] = {k: v for k, v in out["stereo"].items() if k != "frames_used"}
     return out
+
+
+def _finite(o):
+    """A copy of ``o`` in which NaN and infinity are None."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    if o is None or isinstance(o, (str, int)):
+        return o
+    return _finite(to_jsonable(o))
+
+
+def dumps_strict(data) -> str:
+    """JSON every browser can parse. Python would write NaN and infinity as the
+    bare words NaN and Infinity, which JSON.parse refuses, so one such number in
+    one old report file would stop every screen. They are sent as null instead."""
+    try:
+        return json.dumps(data, default=to_jsonable, allow_nan=False)
+    except ValueError:      # rare: pay for the copy only when a non-finite number is really there
+        return json.dumps(_finite(data), allow_nan=False)
 
 
 SERIAL = r"([A-Za-z0-9][A-Za-z0-9-]*)"
@@ -206,7 +256,7 @@ def make_handler(app: App):
             self.wfile.write(body)
 
         def _json(self, data, code=200, extra=None):
-            self._send(code, json.dumps(data, default=to_jsonable).encode(), "application/json", extra)
+            self._send(code, dumps_strict(data).encode(), "application/json", extra)
 
         def _error(self, code, msg):
             self._json({"error": msg}, code)

@@ -348,8 +348,9 @@ def test_a_broken_tag_list_stops_everything_that_needs_ids_instead_of_inventing_
     with pytest.raises(ValueError, match="Setup"):
         store.tag_ids(["HB-3"])
     assert p.read_text() == "{ not json"
+    p.write_text(broken)                               # a file that cannot be read is refused, not overwritten (test_review_dash.py)
     store.update_settings({"headband_tags": {"HB-1": 50, "HB-2": 51}})     # saving the list on the Setup page repairs it
-    assert store.tag_ids(["HB-3"]) == {"HB-1": 50, "HB-2": 51, "HB-3": 52}
+    assert store.tag_ids(["HB-3"]) == {"HB-1": 50, "HB-2": 51, "HB-7": 57, "HB-3": 52}
 
 
 def test_giving_a_new_headset_its_id_leaves_the_rest_of_the_settings_file_alone(tmp_path):

@@ -26,7 +26,7 @@ Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, 
 | Fleet | Can each headset record right now? Ready, Check due, Recalibrate, Not calibrated |
 | Headset | Which recorded hours are purchasable, the calibration in use against its limits, and drift over time |
 | Inbox | What the dock uploaded, what is processing, and what failed and why |
-| Pairs | Clock offset and drift between the two headsets of a pair, and where each head is as seen by the other |
+| Pairs | Clock offset and drift between the two headsets of a pair, where each head is as seen by the other, and any sync or pose report file that could not be read |
 | Setup | Measured square size, expected baseline, board PDF, phone sync page, headband tag sheet and tag ids, file naming |
 
 **Worker screen.** Open `/kiosk` full screen on a tablet or TV at the dock: one colour and one instruction per headset, with no numbers or jargon. Use `/kiosk?serials=HB-0041,HB-0042&station=Line%202` for one screen per station. Tap *Sound off* once to turn on chimes.
@@ -40,6 +40,8 @@ Run it on the dock PC. The dock uploads clips into the inbox folder (`--inbox`, 
 | Amber, **Look at your partner again** | the pose check did not see the partner's headband tag |
 | Red, **Don't use**: take a spare, give this one to *supervisor* | the cameras moved, calibration failed, two retries failed, the headset was never calibrated, or one of its report files is unreadable |
 | Red, **Upload problem**: dock it again | an upload stopped arriving for over 10 minutes, or could not be processed |
+
+An upload that could not be processed stays on the worker screen until a later report of the same kind replaces it: a calibration or board check by that headset's next one, a sync or pose check by that pair's next sync or pose check. A board check recorded after a failed pose upload does not clear it.
 
 Failures are split by who fixes them. A check that never saw the board is a **retry**: the worker redoes it, and it does not mark any hours as affected, because it measured nothing. A check that measured movement means **swap**: the headset leaves the floor for recalibration. After two retries in a row, the screen tells the worker to get the supervisor. Set the supervisor's name in Setup.
 
@@ -191,7 +193,7 @@ A phone still showing the old sync page must be reloaded with the new one.
 
 Recordings made before the swap can be processed again without losing their result. A calibration that passed is re-run on the board named in its own report, whatever *Board spec file* says now. If a re-run sees no markers at all (an old sync clip, which this version cannot read) and the same recording passed before, the passing report is kept and the Inbox shows an error saying so.
 
-The dashboard keeps the list of which headset wears which tag (Setup, *Headband tags*). A headset gets the lowest free id the first time the dock uploads anything from it, and that id never changes by itself. Saving the form changes only the rows that were edited, and it refuses an id another headset already has. Clearing a row frees the id. If the list in `settings.json` is broken, or all 100 ids are used, the Setup page says so in red and pose checks stop with that message instead of guessing ids. `duetcal tags` on the command line numbers from 50 on its own, so with a dashboard print the sheet from Setup.
+The dashboard keeps the list of which headset wears which tag (Setup, *Headband tags*). A headset gets the lowest free id the first time the dock uploads anything from it, and that id never changes by itself. Saving the form changes only the rows that were edited, and it refuses an id another headset already has. Clearing a row frees the id, and that headset gets no id again until one is typed for it (the cleared serials are kept in `settings.json` as `headband_tags_cleared`); a pose clip from it stops with an error until then. If the list in `settings.json` is not valid (two headsets with one id, an id out of range), or all 100 ids are used, the Setup page says so in red and pose checks stop with that message instead of guessing ids. No save erases such a list: saving a setting rewrites only that setting, and saving tag rows merges them into the ids on file, so typing the right id for the headset the message names repairs it. If `settings.json` cannot be read at all (a stray comma after a hand edit), every save is refused until the file is corrected by hand. `duetcal tags` on the command line numbers from 50 on its own, so with a dashboard print the sheet from Setup.
 
 ## How the pose check works
 
