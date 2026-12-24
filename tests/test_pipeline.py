@@ -6,7 +6,7 @@ from duet_calib.board import BoardSpec
 from duet_calib.calibrate import calibrate_stereo, collect_views, load_calibration
 from duet_calib.check import quick_check
 from duet_calib.detect import BoardDetector
-from duet_calib.sync import estimate_offset, lr_consistency, unwrap_codes
+from duet_calib.sync import CODE_MOD, estimate_offset, lr_consistency, unwrap_codes
 from duet_calib.synth import SynthClock, SynthRig, render_calibration_session, simulate_codes
 
 SPEC = BoardSpec()
@@ -72,13 +72,14 @@ def test_sync_offset_accuracy():
 
 def test_unwrap_survives_bad_first_read():
     ts = np.arange(300) / 60.0
-    codes = (np.floor(ts / 0.07).astype(int) + 990) % 1000   # wraps past 999
+    codes = (np.floor(ts / 0.07).astype(int) + CODE_MOD - 10) % CODE_MOD   # wraps past the last code
     codes[0] = 123                                            # garbage first read
     codes[50] = 7                                             # garbage later
     u = unwrap_codes(ts, codes, 0.07)
     assert u[0] == -1 and u[50] == -1
     good = u[u >= 0]
     assert np.all(np.diff(good) >= 0) and good.max() - good.min() > 50
+    assert (u >= 0).sum() >= 290          # the wrap itself is followed, not thrown away as misreads
 
 
 def test_lr_consistency():

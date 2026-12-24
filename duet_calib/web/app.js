@@ -8,6 +8,7 @@ const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? "�
 let STATE = null;
 let route = { name: "fleet" };
 let headsetCache = {};
+let FOOTAGE = null;
 
 /* ---------------------------------------------------------------- icons */
 const ICON = {
@@ -28,7 +29,7 @@ const WINDOW_TONE = {
   certified: ["good", "check", "Certified"], affected: ["critical", "x", "Affected"], unverified: ["warning", "alert", "Unverified"],
   open: ["neutral", "dot", "Open"], uncalibrated: ["serious", "alert", "Uncalibrated"],
 };
-const KIND_LABEL = { calib: "Full calibration", check: "Drift check", sync: "Pair sync" };
+const KIND_LABEL = { calib: "Full calibration", check: "Drift check", sync: "Pair sync", pose: "Pair pose check", work: "Work footage" };
 
 function sessionPill(s) {
   // The backend sends every state it can emit (fleet.SESSION_STATES); anything
@@ -321,7 +322,8 @@ function sessionTable(sessions, showSerial = true) {
       : s.state === "error" ? `<div class="small" style="color:var(--critical-ink)">${esc((s.result && s.result.error) || (j && j.message) || "")}</div>`
       : s.problems.length ? `<div class="small muted">${s.problems.map(esc).join("; ")}</div>` : "";
     const warn = s.warnings.length ? `<div class="small" style="color:var(--warning-ink)">${s.warnings.map(esc).join("; ")}</div>` : "";
-    const btn = busy || !s.complete ? "" : `<button class="btn sm" data-run="${esc(s.key)}">${s.state === "new" ? "Process" : "Rerun"}</button>`;
+    const btn = s.state === "clock" ? `<button class="btn sm" data-run="${esc(s.key)}" data-tip="Only if this computer's own clock was wrong when the clip was docked, and is right now.">Check again</button>`
+      : busy || !s.complete ? "" : `<button class="btn sm" data-run="${esc(s.key)}">${s.state === "new" ? "Process" : "Rerun"}</button>`;
     return `<tr><td>${sessionPill(s)}</td><td>${esc(KIND_LABEL[s.kind])}</td>
       ${showSerial ? `<td class="mono">${s.serials.map((x) => `<a href="#/headset/${encodeURIComponent(x)}">${esc(x)}</a>`).join(" + ")}</td>` : ""}
       <td class="mono small">${esc(s.tag || "–")}</td><td class="num">${esc(when(s.recorded_utc))}${s.time_source !== "sidecar" ? ' <span class="muted small">(file date)</span>' : ""}</td>
@@ -340,35 +342,120 @@ function viewInbox() {
 }
 
 /* ---------------------------------------------------------------- pairs */
+function poseView(v) {
+  // One direction of a pose check: where this headset saw its partner's headband tag.
+  if (!v) return "–";
+  if (v.range_m === undefined) return `<span class="muted">tag ${esc(v.expected_tag)} not seen (${esc(v.frames_with_tag)} of ${esc(v.frames)} frames)</span>`;
+  const side = Math.abs(v.right_deg) < 0.5 ? "straight ahead" : `${fmt(Math.abs(v.right_deg), 0)}° ${v.right_deg > 0 ? "right" : "left"}`;
+  return `${fmt(v.range_m, 2)} m · ${side} <span class="muted small">· ${esc(v.frames_with_tag)} of ${esc(v.frames)} frames</span>`;
+}
+function poseTable(p) {
+  if (!p.poses.length) return `<p class="muted small">No pose checks yet. Both workers look at each other's headsets for 5 seconds, then dock.</p>`;
+  const rows = [...p.poses].reverse().map((s) => {
+    const va = (s.views || {})[p.a], vb = (s.views || {})[p.b];
+    const sizes = [va, vb].map((v) => (v && v.measured_tag_mm != null ? fmt(v.measured_tag_mm, 1) : "–")).join(" / ");
+    return `<tr><td>${s.passed ? pill("good", "check", "Pass") : s.fix === "redo" ? `<span data-tip="${esc("A headband tag was not in view. Nothing was measured, so the workers just do it again.")}">${pill("neutral", "redo", "Retry")}</span>` : pill("critical", "x", "Fail")}</td>
+      <td class="num">${esc(when(s._meta.recorded_utc))}</td><td class="mono small">${esc(s._meta.tag || "–")}</td>
+      <td>${poseView(va)}</td><td>${poseView(vb)}</td><td class="num">${sizes} mm</td>
+      <td class="small muted">${(s.reasons || []).concat(s.notes || []).map(esc).join("; ")}</td></tr>`;
+  }).join("");
+  return `<div style="overflow-x:auto"><table><thead><tr><th>Result</th><th class="num">Recorded</th><th>Tag</th><th>${esc(p.a)} sees ${esc(p.b)}</th><th>${esc(p.b)} sees ${esc(p.a)}</th>
+    <th class="num" data-tip="${esc("Each headband tag's black square as measured by the partner's two cameras. It should match the size in Setup.")}">Tag size seen</th><th>Notes</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function unreadableReports(p) {
+  // Report files in this pair's folder that could not be read (a power cut, a partial copy, a hand edit).
+  // Their results are in neither table and the worker screen cannot see them, so say so here.
+  return (p.unreadable || []).map((f) => `<p class="bad-mark small">Report file ${esc(f)} could not be read. Its result is not shown below; do that sync or pose check again.</p>`).join("");
+}
+
 function viewPairs() {
   const ps = STATE.pairs;
-  const pending = STATE.sessions.filter((s) => s.kind === "sync" && s.state !== "done");
+  const pending = STATE.sessions.filter((s) => (s.kind === "sync" || s.kind === "pose") && s.state !== "done");
   if (!ps.length && !pending.length) {
-    return `<div class="page-head"><div><h1>Pairs</h1></div></div><div class="card empty"><h2>No pair syncs yet</h2>
-      <p>At the start and end of each shift both workers look at the sync page on a phone for 10 seconds.<br>
-      Upload <code>HB-0041_sync_d2start_L.mp4</code> and <code>HB-0042_sync_d2start_L.mp4</code> (same tag) and they are matched as a pair. If two pairs use the same tag, give each pair its own (e.g. d2start-1, d2start-2).</p></div>`;
+    return `<div class="page-head"><div><h1>Pairs</h1></div></div><div class="card empty"><h2>No pair syncs or pose checks yet</h2>
+      <p>At the start and end of each shift both workers look at the sync page on a phone for 10 seconds, then at each other's headsets for 5 seconds.<br>
+      Upload <code>HB-0041_sync_d2start_L.mp4</code> and <code>HB-0042_sync_d2start_L.mp4</code> (same tag) and they are matched as a pair; pose clips work the same way (<code>HB-0041_pose_d2start_L.mp4</code> and <code>_R.mp4</code>). If two pairs use the same tag, give each pair its own (e.g. d2start-1, d2start-2).</p></div>`;
   }
-  return `<div class="page-head"><div><h1>Pairs</h1><p>Clock offset between the two headsets of a pair, so their recordings line up to the frame.</p></div></div>
+  return `<div class="page-head"><div><h1>Pairs</h1><p>Clock offset between the two headsets of a pair, so their recordings line up to the frame, and where each worker's head is as seen by the other.</p></div></div>
   <div class="stack">
-  ${pending.length ? `<div class="card"><h2>Syncs in the inbox</h2>${sessionTable(pending)}</div>` : ""}
+  ${pending.length ? `<div class="card"><h2>In the inbox</h2>${sessionTable(pending)}</div>` : ""}
   ${ps.map((p) => {
     const last = [...p.syncs].reverse().find((s) => s.passed);
     const dr = p.drift[p.drift.length - 1];
+    const pose = [...p.poses].reverse().find((s) => s.passed);
+    const ranges = pose ? Object.values(pose.views || {}).map((v) => v && v.range_m).filter((r) => typeof r === "number") : [];
+    const apart = ranges.length ? ranges.reduce((x, y) => x + y, 0) / ranges.length : null;
     return `<div class="card"><div class="row" style="justify-content:space-between"><h2 class="mono" style="margin:0">${esc(p.a)} + ${esc(p.b)}</h2>
       ${last ? pill("good", "check", "Synced " + ago(last._meta.recorded_utc)) : pill("critical", "x", "No good sync")}</div>
-      <div class="strip" style="grid-template-columns:repeat(3,1fr);margin:14px 0">
+      ${unreadableReports(p)}
+      <div class="strip" style="grid-template-columns:repeat(4,1fr);margin:14px 0">
         <div class="stat"><div class="muted small">Offset (B − A)</div><div class="v">${last ? fmt(last.offset_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
         <div class="stat"><div class="muted small">Uncertainty</div><div class="v">${last ? "± " + fmt(last.std_err_ms, 1) : "–"}<span class="small muted"> ms</span></div></div>
         <div class="stat"><div class="muted small">Clock drift</div><div class="v">${dr && dr.drift_ppm != null ? fmt(dr.drift_ppm, 1) : "–"}<span class="small muted"> ppm</span></div>
           <div class="small muted">${!dr ? "needs two syncs" : dr.drift_ppm == null ? esc(dr.reason || "not comparable") : `over ${hrs(dr.hours)}, ≈ ${fmt(Math.abs(dr.drift_ppm) * 3.6, 0)} ms per hour`}</div></div>
+        <div class="stat"><div class="muted small">Distance apart</div><div class="v">${apart != null ? fmt(apart, 2) : "–"}<span class="small muted"> m</span></div>
+          <div class="small muted">${pose ? "headband tags read " + esc(ago(pose._meta.recorded_utc)) : "needs a pose check"}</div></div>
       </div>
+      <h3>Syncs</h3>
       <table><thead><tr><th>Result</th><th class="num">Recorded</th><th>Tag</th><th class="num">Offset</th><th class="num">± err</th><th class="num">Code changes</th><th>Notes</th></tr></thead><tbody>
       ${[...p.syncs].reverse().map((s) => `<tr><td>${s.passed ? pill("good", "check", "Pass") : pill("critical", "x", "Fail")}</td>
         <td class="num">${esc(when(s._meta.recorded_utc))}</td><td class="mono small">${esc(s._meta.tag || "–")}</td>
         <td class="num">${fmt(s.offset_ms, 1)} ms</td><td class="num">${fmt(s.std_err_ms, 1)} ms</td><td class="num">${s.n_transitions}</td>
         <td class="small muted">${(s.notes || []).concat(s.reasons || []).map(esc).join("; ")}</td></tr>`).join("")}
-      </tbody></table></div>`;
+      </tbody></table>
+      <h3 style="margin-top:18px">Pose checks</h3>
+      ${poseTable(p)}</div>`;
   }).join("")}</div>`;
+}
+
+/* -------------------------------------------------------------- footage */
+const VERDICT = { good: ["good", "check", "Good"], warn: ["warning", "alert", "Look"], fail: ["critical", "x", "Problem"] };
+function viewFootage() {
+  const f = FOOTAGE;
+  if (!f) return `<p class="muted">Loading…</p>`;
+  const waiting = STATE.sessions.filter((s) => s.kind === "work" && s.state !== "done");
+  const head = `<div class="page-head"><div><h1>Footage</h1><p>How much of what was recorded can be used. Look here before any card is wiped.</p></div></div>`;
+  if (!f.parts.length && !waiting.length) {
+    return `${head}<div class="card empty"><h2>No work footage yet</h2><p>Name the parts of a shift like <code>HB-0041_work_d2am-01_L.mp4</code> and <code>_R.mp4</code>, with a <code>.ts.csv</code> each.</p></div>`;
+  }
+  const h = (v) => `${(v || 0).toFixed(1)} h`;
+  const days = f.days.map((d) => {
+    const solo = !d.b;
+    const steps = [d.both_h, d.usable_h, d.calibrated_h, d.synced_h];
+    const why = solo ? "This headset has no partner on file. Do a pair sync, or list the pair in the settings"
+      : d.both_h < 0.8 * Math.max(...Object.values(d.recorded_h)) ? "One headset recorded much less than the other"
+      : d.usable_h < 0.8 * d.both_h ? "Too much covered, dark, still or broken footage; see the parts below"
+      : d.calibrated_h < 0.8 * d.usable_h ? "A board check is missing before or after, or one failed"
+      : d.synced_h < 0.8 * d.calibrated_h ? "No good pair sync both before and after, or a headset restarted in between" : !d.sync_within_target ? "Clocks matched, but not to within 5 ms; see Pairs" : "";
+    return `<tr><td class="num">${esc(d.day)}</td><td class="mono">${esc(solo ? d.a : d.a + " + " + d.b)}</td>
+      <td class="num">${Object.values(d.recorded_h).map(h).join(" / ")}</td>${steps.map((v, i) => `<td class="num">${i === 3 ? `<b>${h(v)}</b>` : h(v)}</td>`).join("")}
+      <td class="num">${d.parts_failed ? `<span class="bad-mark">${d.parts_failed} of ${d.parts}</span>` : `0 of ${d.parts}`}</td><td class="small">${esc(why)}</td></tr>`;
+  }).join("");
+  const mins = (x) => `${(x / 60).toFixed(x < 600 ? 1 : 0)} min`;
+  const rows = f.parts.slice(0, 300).map((r) => `<tr><td>${pill(...(VERDICT[r.verdict] || ["neutral", "dot", "Unknown"]))}</td>
+    <td class="mono">${esc(r.serial)}</td><td class="mono small">${esc(r.tag || "–")}</td><td class="num">${esc(when(r.recorded_utc))}</td>
+    <td class="num">${mins(r.usable_s)} of ${mins(r.duration_s)}</td>
+    <td class="num">${r.hands && r.hands.measured ? Math.round(r.hands.in_view * 100) + "%" : `<span class="muted" data-tip="${esc((r.hands && r.hands.why) || "not looked for")}">not checked</span>`}</td>
+    <td>${r.backed_up ? pill("good", "check", "Yes") : pill("neutral", "dot", "No")}</td>
+    <td class="small" style="min-width:280px">${r.reasons.map((x) => `<div style="color:var(--critical-ink)">${esc(x)}</div>`).join("")}${r.notes.map((x) => `<div class="muted">${esc(x)}</div>`).join("")}</td>
+    <td class="no-print"><a class="small" href="/api/footage/${encodeURIComponent(r.serial)}/${encodeURIComponent(r.id)}">JSON</a></td></tr>`).join("");
+  return `${head}<div class="stack">
+    ${waiting.length ? `<div class="card"><h2>Being checked</h2>${sessionTable(waiting)}</div>` : ""}
+    ${f.unreadable.map((x) => `<p class="bad-mark small">Report file ${esc(x)} could not be read. Press Rerun on that clip in the Inbox.</p>`).join("")}
+    ${days ? `<div class="card"><h2>Hours per pair and day</h2>
+      <p class="muted small" style="margin-top:-6px">Each column keeps only what passed the one before it, so the biggest drop is the thing to fix. The last one is the number to count.</p>
+      <div style="overflow-x:auto"><table class="nowrap"><thead><tr><th class="num">Day</th><th>Pair</th><th class="num">Recorded</th><th class="num">Both at once</th><th class="num">Usable</th><th class="num">Calibrated</th><th class="num">Synced</th><th class="num">Problem parts</th><th>Biggest loss</th></tr></thead><tbody>${days}</tbody></table></div></div>` : ""}
+    ${rows ? `<div class="card"><h2>Recorded parts</h2><div style="overflow-x:auto"><table class="nowrap"><thead><tr><th>Result</th><th>Headset</th><th>Part</th><th class="num">Recorded</th><th class="num">Usable</th><th class="num">Hands seen</th><th>Backed up</th><th>Notes</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${f.parts.length > 300 ? `<p class="small muted">Showing the newest 300 of ${f.parts.length}.</p>` : ""}</div>` : ""}
+  </div>`;
+}
+
+function renderHealth() {
+  const el = $("#health"), items = STATE.health || [];
+  const html = items.map((i) => `<p class="${i.level === "stop" ? "stop" : ""}">${esc(i.text)}.</p>`).join("");
+  if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  el.hidden = !items.length;
 }
 
 /* ---------------------------------------------------------------- setup */
@@ -383,6 +470,8 @@ function viewSetup() {
     <label>Expected baseline (mm)</label>${num("expected_baseline_mm", "0.1")}
     <label>Baseline tolerance (mm)</label>${num("baseline_tol_mm", "0.1")}
     <label>Check due after (hours)</label>${num("check_due_hours", "0.5")}
+    <label>Measured headband tag size (mm)</label>${num("headband_tag_mm", "0.01")}
+    <div class="hint">Caliper reading of the black square on a printed headband tag. The sheet prints it at 80 mm; a wrong size scales every distance by the same amount.</div>
     <label>Use every Nth frame</label>${num("step", "1")}
     <label>Lens model</label><select name="model"><option value="rational"${s.model === "rational" ? " selected" : ""}>Rational (wide lenses, default)</option><option value="standard"${s.model === "standard" ? " selected" : ""}>Standard</option></select>
     <label>Board spec file</label><input type="text" name="board_json" value="${esc(s.board_json || "")}" placeholder="default 11 × 8 board">
@@ -393,33 +482,75 @@ function viewSetup() {
   </div></form>
   <div class="stack">
     <div class="card"><h2>Print and display</h2>
-      <div class="row"><a class="btn" href="/api/assets/board.pdf">Board PDF (A3)</a><a class="btn" href="/api/assets/sync.html">Phone sync page</a></div>
-      <p class="small muted">Print at 100% / actual size and check the 100 mm line. Mount flat on matte foam board. Hold it 25 to 55 cm from the headset.</p></div>
+      <div class="row"><a class="btn" href="/api/assets/board.pdf">Board PDF (A3)</a><a class="btn" href="/api/assets/sync.html">Phone sync page</a><a class="btn" href="/api/assets/tags.pdf">Headband tags PDF (A4)</a></div>
+      <p class="small muted">Print at 100% / actual size and check the 100 mm line. Mount the board flat on matte foam board and hold it 25 to 55 cm from the headset. Glue each headband tag flat on the front of its headset, label at the bottom.</p></div>
+    ${tagCard(s.headband_tags || {}, STATE.headsets.map((h) => h.serial), STATE.tag_problem)}
     <div class="card"><h2>Worker screen</h2>
       <p class="small">A full-screen view for a tablet or TV at the dock: one colour and one instruction per headset, no numbers. It chimes when a headset needs attention (tap "Sound off" once to turn sound on).</p>
       <div class="row"><a class="btn" href="/kiosk" target="_blank" rel="noopener">Open worker screen</a></div>
-      <p class="small muted">One screen per station: <code>/kiosk?serials=HB-0041,HB-0042&amp;station=Line%202</code></p></div>
+      <p class="small muted">One screen per station: <code>/kiosk?serials=HB-0041,HB-0042&amp;station=Line%202</code>. Add <code>&amp;lang=ne</code> for Nepali or <code>&amp;lang=bn</code> for Bengali (first drafts; have a native speaker read them before use).</p></div>
     <div class="card"><h2>Field routine</h2><ol class="routine">
       <li><b>New headset, after a drop, or after a failed check:</b> full calibration, six board poses (2 min).</li>
-      <li><b>Every shift start and end:</b> both workers look at the sync page for 10 s, then hold the board in front of each headset for 20 s.</li>
+      <li><b>Every shift start and end:</b> both workers look at the sync page for 10 s, look at each other's headsets for 5 s, then hold the board in front of each headset for 20 s.</li>
       <li><b>Dock the headsets.</b> Results appear here in about a minute.</li></ol></div>
     <div class="card"><h2>Upload file names</h2>
-      <pre class="naming mono">&lt;SERIAL&gt;_&lt;calib|check|sync&gt;[_&lt;tag&gt;]_&lt;L|R|SBS&gt;.mp4
+      <pre class="naming mono">&lt;SERIAL&gt;_&lt;calib|check|sync|pose|work&gt;[_&lt;tag&gt;]_&lt;L|R|SBS&gt;.mp4
 &lt;same name&gt;.ts.csv
 
 HB-0042_calib_L.mp4
 HB-0042_check_d2start_R.mp4
-HB-0041_sync_d2start_L.mp4</pre>
-      <p class="small muted">Tags have no underscores. Two headsets with sync clips under the same tag are one pair; if two pairs would share a tag, give each pair its own (or list the pairs in settings). Each sidecar starts with <code># wall_clock_at_start_ns=…</code> so results land at the right time.</p></div>
+HB-0041_sync_d2start_L.mp4
+HB-0041_pose_d2start_L.mp4
+HB-0041_work_d2am-01_L.mp4      (+ HB-0041_work_d2am-01.imu.csv)</pre>
+      <p class="small muted">Tags have no underscores. Two headsets with sync (or pose) clips under the same tag are one pair; if two pairs would share a tag, give each pair its own (or list the pairs in settings). Each sidecar starts with <code># wall_clock_at_start_ns=…</code> so results land at the right time.</p></div>
   </div></div>`;
 }
 
+function tagCard(tags, known, problem) {
+  // Every headset the dashboard knows, with or without an id, so a broken or full list can be repaired here.
+  const serials = [...new Set([...Object.keys(tags), ...known.map((x) => x.toUpperCase())])].sort();
+  return `<form class="card" id="tagform"><h2>Headband tags</h2>
+    <p class="small muted" style="margin-top:-6px">Each headset wears one AprilTag (family tag36h11) so its partner's cameras can see where it is. A new headset gets the next free id by itself. Change an id only if the tag glued to that headset is a different one. Clear an id to free it for a headset that is gone; a cleared headset gets no id again until you type one.</p>
+    ${problem ? `<p class="bad-mark small" id="tagproblem">${esc(problem)}</p>` : ""}
+    ${serials.length ? `<table><thead><tr><th>Headset</th><th>Tag id (50 to 149)</th></tr></thead><tbody>
+      ${serials.map((x) => `<tr><td class="mono">${esc(x)}</td><td><input type="number" min="50" max="149" step="1" name="${esc(x)}" value="${esc(tags[x])}" data-was="${esc(tags[x])}" style="width:90px"></td></tr>`).join("")}
+      </tbody></table><div style="margin-top:12px"><button class="btn primary" type="submit">Save tag ids</button></div>`
+      : `<p class="muted small">No headsets yet. They appear here when the dock first uploads a clip.</p>`}</form>`;
+}
+
 document.addEventListener("submit", async (e) => {
+  if (e.target.id === "tagform") {
+    e.preventDefault();
+    // Only what the person changed is sent, and the server merges it into the list on file:
+    // this form may be older than the list. An emptied field takes the headset off the list.
+    // While the list has a problem every filled-in row is sent as well, but never a row that
+    // was drawn blank and left blank: that would clear an id the form simply does not show.
+    const tags = {}, sent = [];
+    for (const el of e.target.querySelectorAll("input[name]")) {
+      const v = el.value.trim();
+      if (v !== el.dataset.was || (STATE.tag_problem && v !== "")) {
+        tags[el.name] = v === "" ? null : Number(v);
+        sent.push([el, v]);
+      }
+    }
+    if (!sent.length) { toast("No tag ids changed"); return; }
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ headband_tags: tags }) });
+      // This form is not redrawn while the cursor is in it, so note here what is now on file.
+      // Without this, changing an id back to what it was before is taken for "nothing changed".
+      for (const [el, v] of sent) el.dataset.was = v;
+      toast("Tag ids saved");
+      refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+    return;
+  }
   if (e.target.id !== "settings") return;
   e.preventDefault();
   const f = new FormData(e.target);
   const body = {};
-  for (const k of ["measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours", "step", "model", "board_json", "supervisor_name"]) body[k] = f.get(k);
+  for (const k of ["measured_square_mm", "expected_baseline_mm", "baseline_tol_mm", "check_due_hours", "step", "model", "board_json", "supervisor_name", "headband_tag_mm"]) body[k] = f.get(k);
   body.auto_process = f.get("auto_process") === "on";
   try {
     await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
@@ -435,17 +566,18 @@ function parseRoute() {
   const h = location.hash.replace(/^#\/?/, "");
   const [a, b] = h.split("/");
   if (a === "headset" && b) return { name: "headset", serial: decodeURIComponent(b) };
-  if (["inbox", "pairs", "setup"].includes(a)) return { name: a };
+  if (["inbox", "pairs", "footage", "setup"].includes(a)) return { name: a };
   return { name: "fleet" };
 }
 
 function render() {
   if (!STATE) return;
+  renderHealth();
   // Don't re-render a form the user is typing in.
-  if (route.name === "setup" && document.activeElement && document.activeElement.closest("#settings")) return;
+  if (route.name === "setup" && document.activeElement && document.activeElement.closest("#settings, #tagform")) return;
   const v = $("#view");
   const html = route.name === "headset" ? viewHeadset(route.serial) : route.name === "inbox" ? viewInbox()
-    : route.name === "pairs" ? viewPairs() : route.name === "setup" ? viewSetup() : viewFleet();
+    : route.name === "pairs" ? viewPairs() : route.name === "footage" ? viewFootage() : route.name === "setup" ? viewSetup() : viewFleet();
   if (v._html !== html) {
     const open = [...v.querySelectorAll("details[open]")].length;
     v.innerHTML = html;
@@ -460,15 +592,38 @@ function render() {
   document.title = route.name === "headset" ? `${route.serial} · Duet calibration` : "Duet calibration";
 }
 
+// A refresh that gets no answer at all is given up after this long, so that one
+// lost request cannot stop the 2 s poll below for good.
+const POLL_GIVE_UP_MS = 30000;
+let refreshing = 0;   // refreshes that are still unanswered
+
 async function refresh() {
+  refreshing++;
+  const ctl = new AbortController();
+  const giveUp = setTimeout(() => ctl.abort(), POLL_GIVE_UP_MS);
   try {
-    STATE = await api("/api/state");
-    if (route.name === "headset") headsetCache[route.serial] = await api(`/api/headsets/${encodeURIComponent(route.serial)}`);
+    const state = await api("/api/state", { signal: ctl.signal });
+    if (ctl.signal.aborted) throw new Error("no answer");   // given up while the answer was still arriving
+    STATE = state;
+    if (route.name === "headset") {
+      const serial = route.serial;
+      const detail = await api(`/api/headsets/${encodeURIComponent(serial)}`, { signal: ctl.signal });
+      if (ctl.signal.aborted) throw new Error("no answer");
+      headsetCache[serial] = detail;
+    }
+    if (route.name === "footage") {
+      const footage = await api("/api/footage", { signal: ctl.signal });
+      if (ctl.signal.aborted) throw new Error("no answer");
+      FOOTAGE = footage;
+    }
     $("#conn").className = "conn";
     $("#conn").textContent = "live";
   } catch (e) {
     $("#conn").className = "conn down";
     $("#conn").textContent = "dashboard server not reachable";
+  } finally {
+    clearTimeout(giveUp);
+    refreshing--;
   }
   render();
 }
@@ -481,4 +636,6 @@ window.addEventListener("hashchange", () => {
 });
 route = parseRoute();
 refresh();
-setInterval(refresh, 2000);
+// The poll skips a turn while an earlier refresh is unanswered: on a slow server, asking
+// again every 2 s only stacks requests up and makes every answer later.
+setInterval(() => { if (!refreshing) refresh(); }, 2000);

@@ -183,3 +183,9 @@ ol.routine li + li { margin-top: 6px; }
   .top, .no-print, .btn { display: none !important; }
   body { background: #fff; } main { padding: 0; max-width: none; } .card { border-color: #ccc; break-inside: avoid; }
 }
+
+/* what is wrong with the dock PC, on every page */
+#health { max-width: 1180px; margin: 14px auto 0; padding: 0 24px; }
+#health p { margin: 0 0 8px; padding: 10px 14px; border-radius: 10px; font-size: 14px; border: 1px solid var(--warning-ink); color: var(--warning-ink); }
+#health p.stop { border-color: var(--critical-ink); color: var(--critical-ink); font-weight: 650; }
+.nowrap td.num, .nowrap td.mono { white-space: nowrap; }
