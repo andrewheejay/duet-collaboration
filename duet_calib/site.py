@@ -114,9 +114,13 @@ def doctor(data: Path, inbox: Path | None = None) -> list[dict]:
 
 
 # ---------------------------------------------------------------- backup
+class StillCopying(Exception):
+    """The file changed while it was being read."""
+
+
 def _copy_checked(src: Path, dst: Path) -> str:
     """Copy, then read the copy back from the disk. Returns its SHA-256; raises OSError if they differ."""
-    part, h = dst.with_name(dst.name + ".part"), hashlib.sha256()
+    part, h, before = dst.with_name(dst.name + ".part"), hashlib.sha256(), src.stat()
     with open(src, "rb") as a, open(part, "wb") as b:
         while block := a.read(1 << 20):
             h.update(block)
@@ -129,63 +133,126 @@ def _copy_checked(src: Path, dst: Path) -> str:
     if sha256(part) != h.hexdigest():
         raise OSError(f"the copy of {src.name} does not match the original; that disk may be failing")
     st = src.stat()
+    if (st.st_size, st.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+        part.unlink()
+        raise StillCopying
     os.utime(part, ns=(st.st_mtime_ns, st.st_mtime_ns))    # the file date is part of how the dashboard knows a clip
     os.replace(part, dst)
     return h.hexdigest()
 
 
-def backup_list(data: Path) -> dict:
+def backup_list(folder: Path) -> dict:
+    """What has been copied, by file name: in the data folder for the Footage page, and on each
+    backup disk for what that disk itself holds (two disks can take turns under one drive letter)."""
     try:
-        d = json.loads((Path(data) / "backup.json").read_text(encoding="utf-8"))
+        d = json.loads((Path(folder) / "backup.json").read_text(encoding="utf-8"))
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def is_backed_up(entry: dict | None, path: Path) -> bool:
-    """Is this exact file (name, size and date) on the backup disk with a checked copy?"""
+    """Is this exact file (name, size and date) on another disk with a checked copy? A copy on the
+    disk the clip itself is on does not count: this answer decides whether a card may be wiped."""
+    if not entry or entry.get("same_disk") or not entry.get("whole"):
+        return False
     try:
         st = path.stat()
     except OSError:
-        return entry is not None
-    return bool(entry) and entry.get("bytes") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns
+        return True
+    return entry.get("bytes") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns
 
 
-def backup(data: Path, inbox: Path, to: Path, log=print) -> dict:
-    """Copy every clip in the inbox, and all reports, to another disk. Never deletes, and
-    never writes over a different file of the same name. Safe to stop and run again."""
-    from .footage import video_finished
+def _same_disk(a: Path, b: Path) -> bool:
+    return os.stat(a).st_dev == os.stat(b).st_dev
+
+
+def backup(data: Path, inbox: Path, to: Path, log=print, settle_s: float = 10.0) -> dict:
+    """Copy every clip in the inbox, and all reports, to another disk. Never deletes or writes over
+    anything: when a clip changed since it was copied, the earlier copy is kept beside the new one,
+    and a file this program did not put there is left alone. Safe to stop and run again.
+
+    Safe while headsets are uploading: a file that changes within ``settle_s``, or a video that is
+    not whole and came in the last 10 minutes, is left for the next run."""
+    from .footage import sha256, video_finished
     data, inbox, to = Path(data), Path(inbox), Path(to)
     (to / "clips").mkdir(parents=True, exist_ok=True)
-    same_disk = os.stat(to).st_dev == os.stat(inbox).st_dev
+    same_disk = _same_disk(to, inbox)
     if same_disk:
         log("WARNING: this folder is on the same disk as the clips, so it does not protect them if the disk fails")
-    done = backup_list(data)
+    done, on_disk = backup_list(data), backup_list(to)
     out = {"copied": 0, "already": 0, "failed": [], "skipped": [], "same_disk": same_disk}
-    for f in sorted(p for p in inbox.iterdir() if p.is_file() and not p.name.startswith(".")):
-        dst, st = to / "clips" / f.name, f.stat()
-        e = done.get(f.name)
-        if is_backed_up(e, f) and dst.exists() and dst.stat().st_size == st.st_size:
-            out["already"] += 1
+
+    def look() -> dict:
+        found = {}
+        for p in inbox.iterdir():
+            try:
+                if p.is_file() and not p.name.startswith("."):
+                    st = p.stat()
+                    found[p] = (st.st_size, st.st_mtime_ns)
+            except FileNotFoundError:       # renamed or removed this very moment
+                pass
+        return found
+
+    def note(name: str, entry: dict) -> None:
+        old = done.get(name)
+        if entry["same_disk"] and old and not old.get("same_disk"):
+            return                          # a copy on this disk never hides a real one
+        if old != entry:
+            done[name] = entry
+            write_json(data / "backup.json", done)
+
+    first = look()
+    time.sleep(settle_s)
+    second = look()
+    try:
+        arrivals = json.loads((data / "arrivals.json").read_text(encoding="utf-8"))
+        came = lambda f, st: arrivals[f.name]["at"] if arrivals[f.name]["sig"] == [st.st_size, st.st_mtime_ns] else time.time()
+        came_or_now = lambda f, st: came(f, st) if f.name in arrivals else time.time()
+    except (OSError, ValueError):
+        came_or_now = lambda f, st: st.st_mtime
+    for f in sorted(second):
+        dst = to / "clips" / f.name
+        try:
+            st = f.stat()
+        except FileNotFoundError:
+            out["skipped"].append(f"{f.name}: renamed or removed while the backup was running")
             continue
-        if f.suffix.lower() in VIDEO_EXT and not video_finished(f) and time.time() - st.st_mtime < 600:
+        if first.get(f) != second[f]:
+            out["skipped"].append(f"{f.name}: still being copied from the headset")
+            continue
+        whole = f.suffix.lower() not in VIDEO_EXT or video_finished(f)
+        e = on_disk.get(f.name)
+        same = e and (e.get("bytes"), e.get("mtime_ns"), e.get("whole")) == (st.st_size, st.st_mtime_ns, whole)
+        if same and dst.exists() and dst.stat().st_size == st.st_size:
+            out["already"] += 1
+            note(f.name, e)
+            continue
+        if not whole and time.time() - came_or_now(f, st) < 600:
             out["skipped"].append(f"{f.name}: still being copied from the headset")
             continue
         try:
-            if dst.exists():
-                from .footage import sha256
-                if sha256(dst) != sha256(f):
+            there = sha256(dst) if dst.exists() else None
+            if there and there != sha256(f):
+                if not e or e.get("sha256") != there:
                     raise OSError("a different file with this name is already there; it was left alone. Rename one of them")
-                digest = sha256(dst)
-            else:
-                digest = _copy_checked(f, dst)
+                kept = dst.with_name(f"{dst.stem}.earlier-{utcnow():%Y%m%dT%H%M%S%f}{dst.suffix}")
+                os.replace(dst, kept)
+                log(f"  {f.name} changed since the last backup; the earlier copy is kept as {kept.name}")
+                there = None
+            digest = there or _copy_checked(f, dst)
+        except (StillCopying, FileNotFoundError):
+            out["skipped"].append(f"{f.name}: still being copied from the headset")
+            continue
         except OSError as err:
             out["failed"].append(f"{f.name}: {err}")
             log(f"  FAILED {f.name}: {err}")
             continue
-        done[f.name] = {"sha256": digest, "bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "to": str(to), "utc": iso(utcnow()),
-                        "same_disk": same_disk}
-        write_json(data / "backup.json", done)
+        # A cut-short video is copied too, but its copy does not count as a backup: it may yet be filled in.
+        on_disk[f.name] = {"sha256": digest, "bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "to": str(to), "utc": iso(utcnow()),
+                           "same_disk": same_disk, "whole": whole}
+        write_json(to / "backup.json", on_disk)
+        note(f.name, on_disk[f.name])
         out["copied"] += 1
         log(f"  copied {f.name}")
     name = to / f"reports-{_dt.datetime.now():%Y-%m-%d-%H%M%S}.zip"

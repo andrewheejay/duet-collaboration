@@ -322,7 +322,8 @@ function sessionTable(sessions, showSerial = true) {
       : s.state === "error" ? `<div class="small" style="color:var(--critical-ink)">${esc((s.result && s.result.error) || (j && j.message) || "")}</div>`
       : s.problems.length ? `<div class="small muted">${s.problems.map(esc).join("; ")}</div>` : "";
     const warn = s.warnings.length ? `<div class="small" style="color:var(--warning-ink)">${s.warnings.map(esc).join("; ")}</div>` : "";
-    const btn = busy || !s.complete ? "" : `<button class="btn sm" data-run="${esc(s.key)}">${s.state === "new" ? "Process" : "Rerun"}</button>`;
+    const btn = s.state === "clock" ? `<button class="btn sm" data-run="${esc(s.key)}" data-tip="Only if this computer's own clock was wrong when the clip was docked, and is right now.">Check again</button>`
+      : busy || !s.complete ? "" : `<button class="btn sm" data-run="${esc(s.key)}">${s.state === "new" ? "Process" : "Rerun"}</button>`;
     return `<tr><td>${sessionPill(s)}</td><td>${esc(KIND_LABEL[s.kind])}</td>
       ${showSerial ? `<td class="mono">${s.serials.map((x) => `<a href="#/headset/${encodeURIComponent(x)}">${esc(x)}</a>`).join(" + ")}</td>` : ""}
       <td class="mono small">${esc(s.tag || "–")}</td><td class="num">${esc(when(s.recorded_utc))}${s.time_source !== "sidecar" ? ' <span class="muted small">(file date)</span>' : ""}</td>
@@ -426,7 +427,7 @@ function viewFootage() {
       : d.both_h < 0.8 * Math.max(...Object.values(d.recorded_h)) ? "One headset recorded much less than the other"
       : d.usable_h < 0.8 * d.both_h ? "Too much covered, dark, still or broken footage; see the parts below"
       : d.calibrated_h < 0.8 * d.usable_h ? "A board check is missing before or after, or one failed"
-      : !d.syncs ? "No good pair sync that day" : !d.sync_within_target ? "Clocks matched, but not to within 5 ms; see Pairs" : "";
+      : d.synced_h < 0.8 * d.calibrated_h ? "No good pair sync both before and after, or a headset restarted in between" : !d.sync_within_target ? "Clocks matched, but not to within 5 ms; see Pairs" : "";
     return `<tr><td class="num">${esc(d.day)}</td><td class="mono">${esc(solo ? d.a : d.a + " + " + d.b)}</td>
       <td class="num">${Object.values(d.recorded_h).map(h).join(" / ")}</td>${steps.map((v, i) => `<td class="num">${i === 3 ? `<b>${h(v)}</b>` : h(v)}</td>`).join("")}
       <td class="num">${d.parts_failed ? `<span class="bad-mark">${d.parts_failed} of ${d.parts}</span>` : `0 of ${d.parts}`}</td><td class="small">${esc(why)}</td></tr>`;

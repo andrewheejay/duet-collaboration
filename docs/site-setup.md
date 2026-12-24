@@ -25,6 +25,7 @@ One page for whoever runs the site. The program runs on one computer at the dock
 |---|---|---|
 | Start | Both workers | Look at the phone together 10 s, look at each other's headset 5 s, hold the board 20 s each, dock |
 | Start | Both workers | Wait for the green screen, then record. A 20-second board check takes about 10 seconds to score once it has copied |
+| Before and after any restart or battery swap | Both workers | Look at the phone together 10 s. Hours without a sync on both sides do not count |
 | End | Both workers | The same three checks, then dock |
 | End | Supervisor | Open **Footage**. Read every red line. Compare "Recorded" with "Synced" |
 | End | Supervisor | Run the backup (below). Wipe a card only when every part on it shows **Backed up: Yes** |

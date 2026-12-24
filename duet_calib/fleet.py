@@ -200,6 +200,8 @@ class Session:
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     clock: str | None = None               # why the recording time cannot be right (see clock_problem)
+    clock_serials: list[str] = field(default_factory=list)   # the headsets whose clock was wrong; the partner's is fine
+    arrived: float | None = None           # when the last of its files reached the inbox (epoch s)
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -259,8 +261,12 @@ def _split_pairs(by_serial: dict[str, dict[str, Path]], known: set[frozenset]) -
     return sorted(out)
 
 
-def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
+def scan_inbox(inbox: Path, known_pairs=(), arrived: dict[str, float] | None = None) -> list[Session]:
     """Group the inbox files into sessions. Unrecognised files are ignored.
+
+    ``arrived`` (file name -> epoch s) says when each file reached the inbox. A recording
+    time is judged against that, not against now: a clock an hour fast must not look
+    right again once an hour has gone by.
 
     ``known_pairs`` (iterable of serial pairs) is how two pairs can share one
     sync or pose tag; see ``_split_pairs``."""
@@ -332,13 +338,16 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
                                     "so one dropped frame will mismatch every pair after it")
 
         # When was this recorded? Prefer the sidecar wall-clock anchor.
-        recorded, source, clock = None, "file time", None
+        recorded, source, clock, clock_serials = None, "file time", None, []
+        here = [arrived[p.name] for f in by_serial.values() for p in f.values() if p.name in (arrived or {})]
+        got = max(here, default=None)
         for s in serials:
             t = _anchor_time(by_serial[s])
             if t is None:
                 continue
-            bad = clock_problem(t)
+            bad = clock_problem(t, _dt.datetime.fromtimestamp(got, _dt.timezone.utc) if got else None)
             if bad:
+                clock_serials.append(s)
                 clock = clock or f"{s}: {bad}. Set the headset's clock, then record this again"
             if recorded is None:
                 recorded, source = t, "sidecar"
@@ -358,6 +367,7 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
             files={s: {k: str(v) for k, v in f.items()} for s, f in by_serial.items()},
             recorded_utc=iso(recorded), time_source=source, fingerprint=h.hexdigest()[:16],
             complete=not problems, problems=problems, warnings=warnings, clock=clock,
+            clock_serials=clock_serials, arrived=got,
         ))
     sessions.sort(key=lambda s: (s.recorded_utc, KIND_ORDER[s.kind], s.key))
     return sessions

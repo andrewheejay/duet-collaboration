@@ -9,6 +9,7 @@ finished uploads when auto-processing is on.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import threading
@@ -24,12 +25,13 @@ from .check import CheckThresholds, quick_check
 from .detect import BoardDetector
 from .footage import check_footage, video_finished
 from .fleet import (Session, Store, boot_offset_s, classify, iso, known_pairs, read_sidecar_anchor, report_id,
-                    scan_inbox, utcnow)
+                    scan_inbox, utcnow, write_json)
 from .io import PairingStats, iter_frames, iter_stereo
 from .sync import estimate_offset, read_codes, wrap_s
 from .tagplan import NO_FREE_ID
 from .tags import PoseThresholds, measure_tags, pose_report
 
+log = logging.getLogger(__name__)
 
 # What can happen to a session. Every runner must end in exactly one of these:
 #
@@ -214,7 +216,7 @@ def _meta(session: Session, **extra) -> dict:
     return {"kind": session.kind, "session_key": session.key, "tag": session.tag,
             "recorded_utc": session.recorded_utc, "time_source": session.time_source,
             "files": session.files, "fingerprint": session.fingerprint,
-            "processed_utc": iso(utcnow()), "warnings": session.warnings, **extra}
+            "processed_utc": iso(utcnow()), "arrived": session.arrived, "warnings": session.warnings, **extra}
 
 
 def run_calibration(session: Session, store: Store, settings: dict, progress) -> Path:
@@ -227,8 +229,14 @@ def run_calibration(session: Session, store: Store, settings: dict, progress) ->
         # whatever "Board spec file" says today (the site may have moved to a new board since).
         spec = BoardSpec.from_dict(earlier["board"])
     else:
-        spec = BoardSpec.load(settings["board_json"]) if settings.get("board_json") else BoardSpec()
-    if settings.get("measured_square_mm"):
+        spec = None
+    in_use = BoardSpec.load(settings["board_json"]) if settings.get("board_json") else BoardSpec()
+    layout = lambda b: (b.dictionary, b.squares_x, b.squares_y)
+    # The measured square in Setup is the board in use today. It corrects a re-run on that same
+    # board, but says nothing about an older one, which keeps the size it was measured at.
+    same_board = spec is None or layout(spec) == layout(in_use)
+    spec = spec or in_use
+    if settings.get("measured_square_mm") and same_board:
         spec = spec.with_measured_square(float(settings["measured_square_mm"]))
     step = int(settings.get("step") or 3)
     total = max(_frame_count(f.get("L") or f["SBS"]) // step, 1)
@@ -247,7 +255,8 @@ def run_calibration(session: Session, store: Store, settings: dict, progress) ->
     data.setdefault("passed", res.passed)
     data.setdefault("reasons", res.reasons)
     data["pairing"] = _pairing(stats)
-    data["_meta"] = _meta(session, measured_square_mm=settings.get("measured_square_mm"))
+    data["_meta"] = _meta(session, measured_square_mm=(settings.get("measured_square_mm") if same_board
+                                                       else earlier["_meta"].get("measured_square_mm")))
     return _file_report(store.headset_dir(serial), rid, data, store, saw_nothing=_no_board(views))
 
 
@@ -381,7 +390,10 @@ def run_work(session: Session, store: Store, settings: dict, progress) -> Path:
         rep["notes"].insert(0, "the headset gave no recording time, so this footage cannot be matched to the partner's")
         rep["verdict"] = "warn" if rep["passed"] else "fail"
     rep["serial"], rep["action"] = serial, WORK_ACTIONS[rep["verdict"]]
-    rep["_meta"] = _meta(session, clock=session.clock)
+    f = session.files[serial]
+    ts = f.get("L_ts") or f.get("SBS_ts")
+    # Which boot of the headset this is: a sync only holds for footage from the same one.
+    rep["_meta"] = _meta(session, clock=session.clock, host_minus_wall_s=boot_offset_s(read_sidecar_anchor(Path(ts))) if ts else None)
     # Not through _file_report: what to do with footage has its own words, and a redo is not possible.
     return store.save_report(store.footage_dir(serial), report_id("work", session.recorded_utc, session.tag), rep)
 
@@ -390,6 +402,11 @@ RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync, "pose
 
 
 # --------------------------------------------------------------------------
+def _steady() -> float:
+    """Seconds that nobody can set, and that keep counting while the computer sleeps."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic()
+
+
 CUT_SHORT_AFTER_S = 600    # work footage that is still not whole this long after its last change was cut short
 SIDECAR_WAIT_S = 60        # how long a video waits for its timestamp file before it is scored without
 
@@ -406,6 +423,12 @@ class Processor:
         self.scan_error: str | None = None
         self._first_seen: dict[str, tuple[str, float]] = {}   # key -> (fingerprint, when this version of the files first showed up)
         self.copying: dict[str, str] = {}      # session key -> the video that is not all there yet
+        self.unfinished: set[str] = set()      # the same, plus footage given up on and judged as it is
+        self._arrivals: dict[str, dict] | None = None   # file name -> {"sig": size and date, "at": when it came}
+        self._arrivals_saved: dict | None = None
+        self._noted_now: set[str] = set()      # files whose arrival was noted by this process, so on this process's clock
+        self._clock_offset: float | None = None
+        self._scan_lock = threading.Lock()
         self._finished: dict[str, bool] = {}   # video path + size + time -> is it all there
         self.jobs: dict[str, dict] = {}        # session key -> live job state
         self.sessions: dict[str, Session] = {}
@@ -415,14 +438,69 @@ class Processor:
 
     # scanning -----------------------------------------------------------
     def scan(self) -> list[Session]:
-        found = scan_inbox(self.inbox, known_pairs(self.store))
-        copying = {s.key: why for s in found if s.complete and (why := self._still_copying(s))}
+        with self._scan_lock:
+            found = scan_inbox(self.inbox, known_pairs(self.store), self._note_arrivals())
+            unfinished = {s.key: why for s in found if s.complete and (why := self._unfinished_video(s))}
+        # Footage cut by a power loss never gets finished. After a while it is judged as it is.
+        given_up = {s.key for s in found if s.kind == "work" and s.arrived and time.time() - s.arrived > CUT_SHORT_AFTER_S}
         with self._lock:
-            self.copying = copying
+            self.unfinished = set(unfinished)
+            self.copying = {k: why for k, why in unfinished.items() if k not in given_up}
             self.sessions = {s.key: s for s in found}
         return found
 
-    def _still_copying(self, s: Session) -> str | None:
+    def _note_arrivals(self) -> dict[str, float]:
+        """When each file reached the inbox, by name. Kept on disk, because nothing else knows: a
+        file's own date can be the headset's (copy tools keep it), and the headset's clock is what is in doubt."""
+        path = self.store.root / "arrivals.json"
+        if self._arrivals is None:
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+                self._arrivals = {k: v for k, v in old.items() if isinstance(v, dict) and "sig" in v and isinstance(v.get("at"), (int, float))}
+            except (OSError, ValueError, AttributeError):
+                self._arrivals = {}
+        # The dock PC's own clock can be set right while this runs. What was noted on the old clock moves with it,
+        # or good clips would stay "from the future" for ever.
+        now, seen = time.time(), {}
+        offset = now - _steady()
+        jump = offset - self._clock_offset if self._clock_offset is not None else 0.0
+        self._clock_offset = offset
+        if abs(jump) > 60:
+            for name in self._noted_now & set(self._arrivals):
+                self._arrivals[name] = {**self._arrivals[name], "at": self._arrivals[name]["at"] + jump}
+        for p in self.inbox.iterdir() if self.inbox.exists() else []:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            sig = [st.st_size, st.st_mtime_ns]
+            old = self._arrivals.get(p.name)
+            if old and old["sig"] == sig:
+                seen[p.name] = old
+            else:
+                seen[p.name] = {"sig": sig, "at": now}
+                self._noted_now.add(p.name)
+        self._arrivals = seen
+        if seen != self._arrivals_saved:
+            try:
+                write_json(path, seen)
+                self._arrivals_saved = dict(seen)
+            except OSError as e:    # a full disk must not stop the screens that say the disk is full; tried again next scan
+                log.warning("could not save %s: %s", path.name, e)
+        return {k: v["at"] for k, v in seen.items()}
+
+    def arrived_now(self, key: str) -> None:
+        """Judge a clip's recording time afresh: a person says this computer's own clock was wrong when it came in."""
+        with self._lock:
+            s = self.sessions.get(key)
+        if s is None or not s.clock:
+            return
+        with self._scan_lock:
+            for cams in s.files.values():
+                for f in cams.values():
+                    (self._arrivals or {}).pop(Path(f).name, None)
+
+    def _unfinished_video(self, s: Session) -> str | None:
         """Which video of a session is not all there yet, or None. It holds back automatic processing
         only; a person can still press Process. A size that stopped changing is no proof: some
         copy tools reserve the whole file first, and a slow card can stall for a while."""
@@ -439,10 +517,24 @@ class Processor:
                     if len(self._finished) > 100_000:
                         self._finished.clear()
                     self._finished[key] = video_finished(f)
-                # Footage cut by a power loss never gets finished. After a while it is judged as it is.
-                gave_up = s.kind == "work" and time.time() - st.st_mtime > CUT_SHORT_AFTER_S
-                if not self._finished[key] and not gave_up:
+                if not self._finished[key]:
                     return f"{Path(f).name} is still being copied, or was cut short"
+        return None
+
+    def _calibration_first(self, s: Session) -> str | None:
+        """The headset whose newer calibration is still on its way through, or None. Clips docked
+        together run side by side, and a check scored before its calibration is filed would be
+        held against the old one: a good, freshly calibrated headset would read "cameras moved"."""
+        if s.kind not in ("check", "pose"):
+            return None
+        settings, ledger = self.store.settings(), self.store.ledger()
+        with self._lock:
+            calibs = [c for c in self.sessions.values() if c.kind == "calib" and c.serials[0] in s.serials and c.recorded_utc <= s.recorded_utc]
+        for c in calibs:
+            state = self.state_of(c, ledger)
+            uploading = state == "incomplete" and c.arrived and time.time() - c.arrived < CUT_SHORT_AFTER_S
+            if state in ("queued", "running") or uploading or (state == "new" and settings.get("auto_process")):
+                return c.serials[0]
         return None
 
     def state_of(self, s: Session, ledger: dict) -> str:
@@ -451,7 +543,9 @@ class Processor:
                     or (job["state"] == "waiting" and job.get("fingerprint") == s.fingerprint)):
             return job["state"]
         e = ledger.get(s.key)
-        if e and e.get("fingerprint") == s.fingerprint:
+        # A video judged while half copied can be completed without its size or date changing, so look again.
+        filled_in = e and e.get("unfinished") and s.key not in self.unfinished
+        if e and e.get("fingerprint") == s.fingerprint and not filled_in:
             return e.get("state", "done")
         if s.clock and s.kind != "work":
             return "clock"
@@ -459,9 +553,12 @@ class Processor:
 
     def _auto_tick(self) -> None:
         found = self.scan()
-        if not self.store.settings().get("auto_process"):
-            return
         ledger = self.store.ledger()
+        if not self.store.settings().get("auto_process"):
+            for s in found:     # started by a person, then held back for a calibration: that start still counts
+                if self.state_of(s, ledger) == "waiting" and self._can_run_now(s):
+                    self.enqueue(s.key)
+            return
         for s in found:
             # Only queue once the upload has stopped changing for one scan.
             stable = self._sizes.get(s.key) == s.fingerprint
@@ -481,7 +578,7 @@ class Processor:
     def _can_run_now(self, s: Session) -> bool:
         """Has the calibration a waiting check needs been filed since? Normally the calibration itself
         starts it again, but with several workers it can finish in the moment before the check starts waiting."""
-        return s.complete and all(self.store.latest_passing_calibration(x, before_utc=s.recorded_utc) for x in s.serials)
+        return s.complete and not self._calibration_first(s) and all(self.store.latest_passing_calibration(x, before_utc=s.recorded_utc) for x in s.serials)
 
     def _watch(self) -> None:
         while not self._stop.is_set():
@@ -541,31 +638,35 @@ class Processor:
         def progress(msg, frac):
             j.update(message=msg, fraction=max(0.0, min(1.0, float(frac))))
 
+        unfinished = key in self.unfinished
         try:
+            newer = self._calibration_first(s)
+            if newer:
+                raise NotReady(f"waiting for the new calibration of {newer}, which is still being processed")
             path = RUNNERS[s.kind](s, self.store, self.store.settings(), progress)
             rep = json.loads(path.read_text())
             state = "done"
             j.update(state=state, message=("PASS" if rep.get("passed") else "FAIL"), fraction=1.0,
                      passed=bool(rep.get("passed")), fix=classify(rep), report=str(path.relative_to(self.store.root)))
             self.store.mark(key, fingerprint=s.fingerprint, state=state, passed=bool(rep.get("passed")), fix=j["fix"],
-                            report=j["report"], processed_utc=iso(utcnow()), error=None)
+                            report=j["report"], processed_utc=iso(utcnow()), error=None, unfinished=unfinished)
         except NotReady as e:
             # Not an outcome: leave the ledger alone so a restart or a new calibration retries it.
             j.update(state="waiting", message=str(e), fraction=0.0)
         except JobError as e:
             j.update(state="error", message=str(e))
-            self.store.mark(key, fingerprint=s.fingerprint, state="error", error=str(e), processed_utc=iso(utcnow()))
+            self.store.mark(key, fingerprint=s.fingerprint, state="error", error=str(e), processed_utc=iso(utcnow()), unfinished=unfinished)
         except Exception as e:
             traceback.print_exc()
             msg = f"{type(e).__name__}: {e}"
             j.update(state="error", message=msg)
-            self.store.mark(key, fingerprint=s.fingerprint, state="error", error=msg, processed_utc=iso(utcnow()))
+            self.store.mark(key, fingerprint=s.fingerprint, state="error", error=msg, processed_utc=iso(utcnow()), unfinished=unfinished)
         j["finished_utc"] = iso(utcnow())
-        if s.kind == "calib" and j.get("passed"):
+        if s.kind == "calib":       # passed or not: a check held back for it now runs against what is on file
             self._retry_waiting(s.serials)
 
     def _retry_waiting(self, serials: list[str]) -> None:
-        """A calibration just passed: queue the checks and pose checks that were waiting for one."""
+        """A calibration is done: queue the checks and pose checks that were waiting for one."""
         with self._lock:
             keys = [k for k, w in self.jobs.items() if w["state"] == "waiting" and set(w["serials"]) & set(serials)]
         for k in keys:

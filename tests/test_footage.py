@@ -138,7 +138,11 @@ def test_footage_goes_through_the_inbox_without_touching_the_worker_screen(tmp_p
 
 def _rep(start, hours, usable=None, passed=True, **meta):
     return {"passed": passed, "duration_s": hours * 3600, "usable_spans": usable if usable is not None else [[0, hours * 3600]],
-            "_meta": {"kind": "work", "recorded_utc": start, "time_source": "sidecar", **meta}}
+            "_meta": {"kind": "work", "recorded_utc": start, "time_source": "sidecar", "host_minus_wall_s": 0.0, **meta}}
+
+
+def _sync(t, a=0.0, b=0.0, within=True):
+    return {"passed": True, "within_target": within, "_meta": {"recorded_utc": t, "host_minus_wall_s": {"A": a, "B": b}}}
 
 
 def test_pair_day_counts_only_what_both_headsets_have():
@@ -146,7 +150,7 @@ def test_pair_day_counts_only_what_both_headsets_have():
     foot = {"A": [_rep("2026-12-20T08:00:00Z", 4)], "B": [_rep("2026-12-20T09:00:00Z", 4, usable=[[0, 7200]])]}
     ev = lambda kind, t: {"passed": True, "measured": True, "_meta": {"kind": kind, "id": f"{kind}{t}", "recorded_utc": t, "calibration_id": "calib2026-12-20T07:00:00Z"}}
     reps = [ev("calib", "2026-12-20T07:00:00Z"), ev("check", "2026-12-20T07:30:00Z"), ev("check", "2026-12-20T10:00:00Z")]
-    sync = [{"passed": True, "within_target": True, "_meta": {"recorded_utc": "2026-12-20T07:40:00Z"}}]
+    sync = [_sync("2026-12-20T07:40:00Z"), _sync("2026-12-20T13:10:00Z")]
     (d,) = pair_days(foot, [("B", "A")], lambda s: reps, lambda a, b: sync, tz=utc)
     assert (d["both_h"], d["usable_h"], d["calibrated_h"], d["synced_h"]) == (3, 2, 1, 1)
     (d,) = pair_days(foot, [("A", "B")], lambda s: reps, lambda a, b: [], tz=utc)
@@ -166,14 +170,26 @@ def test_footage_with_a_reset_clock_is_checked_but_fails(tmp_path):
     assert p["verdict"] == "fail" and "clock was wrong" in p["reasons"][0]
 
 
-def test_cut_short_footage_is_judged_after_a_while_not_left_waiting(tmp_path):
+def test_cut_short_footage_is_judged_after_a_while_not_left_waiting(tmp_path, monkeypatch):
     app = App(tmp_path / "d")
     f = clip(app.inbox, "HB-0041_work_x", secs=12)
     b = open(f["L"], "rb").read()
     open(f["L"], "wb").write(b[: len(b) // 2])
     app.proc.scan()
     assert app.proc.snapshot()[0]["state"] == "incomplete"
-    os.utime(f["L"], (time.time() - 700,) * 2)
+    os.utime(f["L"], (time.time() - 7000,) * 2)            # an old file date says nothing: copy tools keep it
+    app.proc.scan()
+    assert app.proc.snapshot()[0]["state"] == "incomplete"
+    monkeypatch.setattr("duet_calib.jobs.CUT_SHORT_AFTER_S", 0)
+    app.proc.scan()
+    assert app.proc.snapshot()[0]["state"] == "new"
+    # Judged too early after all: the copy completes with the same size and date, and is looked at again.
+    st = os.stat(f["L"])
+    assert app.proc.run_now("work:HB-0041:x")["passed"] is False
+    app.proc.scan()
+    assert app.proc.snapshot()[0]["state"] == "done"
+    open(f["L"], "wb").write(b)
+    os.utime(f["L"], ns=(st.st_mtime_ns, st.st_mtime_ns))
     app.proc.scan()
     assert app.proc.snapshot()[0]["state"] == "new"
 
@@ -188,3 +204,41 @@ def test_a_broken_hand_model_does_not_stop_the_check(tmp_path):
     (tmp_path / "m.onnx").write_bytes(b"not a model")
     r = check_footage(clip(tmp_path, "a", secs=12), hand_model=tmp_path / "m.onnx")
     assert r["passed"] and not r["hands"]["measured"] and "did not start" in r["hands"]["why"]
+
+
+def test_a_sync_counts_only_on_both_sides_and_within_one_boot():
+    utc = dt.timezone.utc
+    ev = lambda kind, t: {"passed": True, "measured": True, "_meta": {"kind": kind, "id": kind + t, "recorded_utc": t, "calibration_id": "calib2026-12-20T07:00:00Z"}}
+    reps = [ev("calib", "2026-12-20T07:00:00Z"), ev("check", "2026-12-20T07:30:00Z"), ev("check", "2026-12-20T18:00:00Z")]
+    # B restarts at noon: its host clock starts again.
+    foot = {"A": [_rep("2026-12-20T08:00:00Z", 4), _rep("2026-12-20T13:00:00Z", 4)],
+            "B": [_rep("2026-12-20T08:00:00Z", 4), _rep("2026-12-20T13:00:00Z", 4, host_minus_wall_s=-18000.0)]}
+    hours = lambda syncs: pair_days(foot, [("A", "B")], lambda s: reps, lambda a, b: syncs, tz=utc)[0]
+    assert hours([_sync("2026-12-20T07:40:00Z")])["synced_h"] == 0                              # one side only: the clocks drift
+    assert hours([_sync("2026-12-20T07:40:00Z"), _sync("2026-12-20T17:30:00Z", b=-18000.0)])["synced_h"] == 0   # the restart is in between
+    d = hours([_sync("2026-12-20T07:40:00Z"), _sync("2026-12-20T12:05:00Z", within=False), _sync("2026-12-20T17:30:00Z", b=-18000.0)])
+    assert d["calibrated_h"] == 8 and d["synced_h"] == 4 and not d["sync_within_target"]
+
+
+def test_a_night_shift_adds_up_across_midnight():
+    utc = dt.timezone.utc
+    foot = {"A": [_rep("2026-12-20T23:30:00Z", 0.5), _rep("2026-12-21T00:00:00Z", 0.5)],
+            "B": [_rep("2026-12-20T23:40:00Z", 0.5), _rep("2026-12-21T00:10:00Z", 0.5)]}
+    days = pair_days(foot, [("A", "B")], lambda s: [], lambda a, b: [], tz=utc)
+    assert [d["day"] for d in days] == ["2026-12-21", "2026-12-20"]
+    assert sum(d["both_h"] for d in days) == pytest.approx(50 / 60, abs=0.002)
+    assert [d["parts"] for d in days] == [2, 2]
+
+
+def test_a_headset_with_no_partner_is_listed_day_by_day():
+    foot = {"A": [_rep(f"2026-12-{d}T08:00:00Z", 8) for d in (18, 19, 20)]}
+    days = pair_days(foot, [], lambda s: [], lambda a, b: [], tz=dt.timezone.utc)
+    assert [(d["day"], d["recorded_h"]["A"], d["parts"]) for d in days] == [(f"2026-12-{d}", 8, 1) for d in (20, 19, 18)]
+
+
+def test_a_camera_that_starts_late_loses_the_start_not_the_end(tmp_path):
+    f = clip(tmp_path, "a", drop={("R", k) for k in range(0, 40)} | {("R", k) for k in range(600, 620)})
+    r = check_footage(f)
+    assert r["cameras"]["R"]["starts_s"] == pytest.approx(4, abs=0.01)
+    (a, b), (c, d) = r["usable_spans"]
+    assert (a, b, c, d) == pytest.approx((4, 59.9, 62, 100), abs=0.15)      # the hole is where it was, not 4 s early

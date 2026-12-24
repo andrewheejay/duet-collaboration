@@ -67,7 +67,7 @@ Code: `fleet.py` (inbox parsing, store, window rules, no OpenCV), `jobs.py` (run
 
 ```bash
 pip install -e .          # gives you the `duetcal` command
-python -m pytest -q       # 166 tests (engine ground truth, tags, dashboard, footage, factory faults), about 5 min
+python -m pytest -q       # 182 tests (engine ground truth, tags, dashboard, footage, factory faults), about 5 min
 ```
 
 ## At a factory
@@ -81,7 +81,7 @@ python -m pytest -q       # 166 tests (engine ground truth, tags, dashboard, foo
 | Copy clips and reports to another disk, reading every copy back | `duetcal backup --data <folder> --to E:\duet-backup` |
 | Check one recorded part by hand | `duetcal footage --left ... --right ... --left-timestamps ... --right-timestamps ... --imu ...` |
 
-**Work footage.** Recorded parts go in the same inbox, named `HB-0041_work_<part>_L.mp4` and `_R.mp4`, each with its `.ts.csv`, plus `HB-0041_work_<part>.imu.csv` for the motion sensor (first column `t_host_ns`, on the cameras' clock). The Footage page shows, for each part, how many minutes are usable (not dark, covered, lying still, or missing) and, for each pair and day, how many hours survive each test in turn: both recorded, both usable, both calibrated, clocks matched. Limits are in `footage.FootageThresholds`; those for covered lenses, stillness and hands are guesses until real footage has been through. Footage has its own queue, so it never delays a worker waiting for a board check.
+**Work footage.** Recorded parts go in the same inbox, named `HB-0041_work_<part>_L.mp4` and `_R.mp4`, each with its `.ts.csv`, plus `HB-0041_work_<part>.imu.csv` for the motion sensor (first column `t_host_ns`, on the cameras' clock). The Footage page shows, for each part, how many minutes are usable (not dark, covered, lying still, or missing) and, for each pair and day, how many hours survive each test in turn: both recorded, both usable, both calibrated, clocks matched. Clocks count as matched only between two good syncs with neither headset restarted in between, so a battery swap in the middle of a shift needs a sync on each side of it. Limits are in `footage.FootageThresholds`; those for covered lenses, stillness and hands are guesses until real footage has been through. Footage has its own queue, so it never delays a worker waiting for a board check.
 
 **What it survives.** Power cuts (files reach the disk before they replace the old ones, and a damaged list of processed clips is rebuilt from the reports), half-copied uploads, timestamp files that arrive late, a headset whose clock was reset, a full or unplugged disk (said on every page), and two copies started at once (the second refuses). Other computers can open the screens but cannot change settings.
 

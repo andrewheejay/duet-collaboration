@@ -254,7 +254,6 @@ def check_footage(files: dict[str, str], th: FootageThresholds | None = None, ha
             fails.append(f"the {name[cam]} camera dropped {info['dropped']:.1%} of its frames (the limit is {th.max_dropped_fail:.0%})")
         elif info["dropped"] > th.max_dropped_warn:
             warns.append(f"the {name[cam]} camera dropped {info['dropped']:.1%} of its frames")
-        bad += info["gaps"]
 
     main = next((c for c in cams if c in times), None)
     if main is None:
@@ -264,13 +263,20 @@ def check_footage(files: dict[str, str], th: FootageThresholds | None = None, ha
         warns.append("no per-frame timestamps: dropped frames cannot be seen and the two headsets cannot be lined up exactly")
     t0 = float(times[main][np.isfinite(times[main])][0])
     duration = rep["cameras"][main]["duration_s"]
+    clocked = all(rep["cameras"][c].get("has_timestamps") for c in times)
+    for cam, ts in times.items():
+        # Everything is placed on the main camera's clock: the other one can start late or stop early.
+        # (Without timestamps nothing says where, so both are taken to start together.)
+        lead = float(ts[np.isfinite(ts)][0]) - t0 if clocked else 0.0
+        end = lead + rep["cameras"][cam]["duration_s"]
+        rep["cameras"][cam]["starts_s"] = round(lead, 3)
+        bad += [[a + lead, b + lead] for a, b in rep["cameras"][cam]["gaps"]]
+        bad += [span for span in ([0.0, min(lead, duration)], [max(end, 0.0), duration]) if span[1] - span[0] > th.max_gap_s]
     if damaged:
         bad.append([0.0, duration])       # one camera alone gives no depth
     elif len(cams) == 2:
-        both = min(rep["cameras"][c]["duration_s"] for c in cams)
-        if duration - both > 1.0 or rep["cameras"]["R"]["duration_s"] - duration > 1.0:
+        if abs(rep["cameras"]["R"]["duration_s"] - duration) > 1.0:
             warns.append(f"the left camera recorded {_mins(rep['cameras']['L']['duration_s'])} and the right {_mins(rep['cameras']['R']['duration_s'])}")
-            bad.append([both, duration])
         if all(rep["cameras"][c]["has_timestamps"] for c in cams):
             l, r = (np.sort(times[c][np.isfinite(times[c])]) for c in cams)
             near = np.clip(np.searchsorted(r, l), 1, len(r) - 1)
@@ -395,6 +401,55 @@ def _hours(spans) -> float:
     return round(sum(b - a for a, b in spans) / 3600, 3)
 
 
+def _by_day(spans, tz) -> dict[str, list[list[float]]]:
+    """Spans cut at local midnight, by date."""
+    out: dict[str, list[list[float]]] = {}
+    for a, b in spans:
+        while a < b:
+            d = _dt.datetime.fromtimestamp(a, _dt.timezone.utc).astimezone(tz)
+            # Naive midnight, then made local: right on the days the clocks change too.
+            midnight = _dt.datetime.combine(d.date() + _dt.timedelta(days=1), _dt.time())
+            stop = min(b, (midnight.replace(tzinfo=tz) if tz else midnight).timestamp())
+            out.setdefault(d.date().isoformat(), []).append([a, stop])
+            a = stop
+    return out
+
+
+def _same_clock(sync: dict, serial: str, rep: dict, at: float) -> bool:
+    """Was this part recorded in the same boot of the headset as the sync? (See ``fleet._same_boot``.)"""
+    s, r = (sync["_meta"].get("host_minus_wall_s") or {}).get(serial), rep["_meta"].get("host_minus_wall_s")
+    far = abs(at - parse_iso(sync["_meta"]["recorded_utc"]).timestamp())
+    return s is not None and r is not None and abs(s - r) <= 5.0 + 1e-4 * far
+
+
+def _synced(a: str, b: str, footage: dict, syncs: list[dict]) -> tuple[list, list]:
+    """(spans whose clocks were matched, those matched to within the goal).
+
+    A sync gives the offset at one moment, and two headset clocks wander apart by milliseconds
+    within minutes. So footage counts only between two good syncs, with neither headset
+    restarted in between: the two offsets then give the one for every moment."""
+    good = sorted((s for s in syncs if s.get("passed")), key=lambda s: s["_meta"]["recorded_utc"])
+    when = [parse_iso(s["_meta"]["recorded_utc"]).timestamp() for s in good]
+    every, close = [], []
+    placed = lambda x: sorted(((*s, r) for r in footage.get(x, []) for s in _wall_spans(r, "all")), key=lambda p: p[0])
+    parts_b, first = placed(b), 0
+    longest = max((hi - lo for lo, hi, _ in parts_b), default=0.0)
+    for a0, a1, ra in placed(a):
+        while first < len(parts_b) and parts_b[first][0] + longest <= a0:
+            first += 1                              # over before this part of A starts, and so before every later one
+        for b0, b1, rb in parts_b[first:]:
+            if b0 >= a1:
+                break
+            for lo, hi in intersect([[a0, a1]], [[b0, b1]]):
+                ok = [k for k, s in enumerate(good) if _same_clock(s, a, ra, lo) and _same_clock(s, b, rb, lo)]
+                for i, j in zip(ok, ok[1:]):
+                    span = intersect([[lo, hi]], [[when[i], when[j]]])
+                    every += span
+                    if good[i].get("within_target") and good[j].get("within_target"):
+                        close += span
+    return merge(every), merge(close)
+
+
 def pair_days(footage: dict[str, list[dict]], pairs, headset_reports, syncs, tz=None) -> list[dict]:
     """Per pair and day: how much both headsets recorded, and how much of it can be used.
 
@@ -402,12 +457,13 @@ def pair_days(footage: dict[str, list[dict]], pairs, headset_reports, syncs, tz=
     problem to fix: ``both`` (the partner recorded at the same time), ``usable`` (both
     clips passed and neither camera was covered or lying still), ``calibrated`` (both
     headsets passed a board check before and after), ``synced`` (the clocks were matched
-    on the same day). ``synced`` is the number of hours to count.
+    before and after, see ``_synced``). ``synced`` is the number of hours to count.
+
+    Everything is matched on one timeline and only then cut into local days, so a
+    night shift adds up the same as a day shift.
 
     ``headset_reports(serial)`` gives calibration reports, ``syncs(a, b)`` the pair's syncs."""
-    day_of = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).astimezone(tz).date().isoformat()
-    out = []
-    certified = {}
+    out, certified, paired = [], {}, set()
 
     def cert(serial):
         if serial not in certified:
@@ -415,32 +471,34 @@ def pair_days(footage: dict[str, list[dict]], pairs, headset_reports, syncs, tz=
                                  for w in windows(headset_reports(serial)) if w["status"] == "certified"]
         return certified[serial]
 
-    paired = set()
-    for a, b in sorted({tuple(sorted(p)) for p in pairs}):
-        if a not in footage and b not in footage:
-            continue
-        paired |= {a, b}
-        days = sorted({day_of(s[0]) for x in (a, b) for r in footage.get(x, []) for s in _wall_spans(r, "all")})
-        for day in days:
-            of = lambda x, key: merge(s for r in footage.get(x, []) for s in _wall_spans(r, key)
-                                      if day_of(_wall_spans(r, "all")[0][0]) == day)
-            both = intersect(of(a, "all"), of(b, "all"))
-            usable = intersect(of(a, "usable"), of(b, "usable"))
-            calibrated = intersect(intersect(usable, cert(a)), cert(b))
-            good = [s for s in syncs(a, b) if s.get("passed") and day_of(parse_iso(s["_meta"]["recorded_utc"]).timestamp()) == day]
-            parts = [r for x in (a, b) for r in footage.get(x, []) if _wall_spans(r, "all")
-                     and day_of(_wall_spans(r, "all")[0][0]) == day]
-            out.append({"a": a, "b": b, "day": day, "recorded_h": {a: _hours(of(a, "all")), b: _hours(of(b, "all"))},
-                        "both_h": _hours(both), "usable_h": _hours(usable), "calibrated_h": _hours(calibrated),
-                        "synced_h": _hours(calibrated) if good else 0.0, "syncs": len(good),
-                        "sync_within_target": bool(good) and all(s.get("within_target") for s in good),
+    def add(a, b, serials):
+        of = lambda x, key: merge(s for r in footage.get(x, []) for s in _wall_spans(r, key))
+        both = intersect(of(a, "all"), of(b, "all")) if b else []
+        usable = intersect(of(a, "usable"), of(b, "usable")) if b else []
+        calibrated = intersect(intersect(usable, cert(a)), cert(b)) if b else []
+        good = syncs(a, b) if b else []
+        matched, close = _synced(a, b, footage, good) if b else ([], [])
+        synced = intersect(calibrated, matched)
+        cut = {k: _by_day(v, tz) for k, v in (("both", both), ("usable", usable), ("calibrated", calibrated), ("synced", synced),
+                                              ("close", intersect(synced, close)))}
+        recorded = {x: _by_day(of(x, "all"), tz) for x in serials}
+        starts: dict[str, list[dict]] = {}
+        for x in serials:
+            for r in footage.get(x, []):
+                for s in _wall_spans(r, "all"):
+                    starts.setdefault(next(iter(_by_day([s], tz))), []).append(r)
+        for day in sorted({d for x in serials for d in recorded[x]}):
+            h = {k: _hours(v.get(day, [])) for k, v in cut.items()}
+            parts = starts.get(day, [])
+            out.append({"a": a, "b": b, "day": day, "recorded_h": {x: _hours(recorded[x].get(day, [])) for x in serials},
+                        "both_h": h["both"], "usable_h": h["usable"], "calibrated_h": h["calibrated"], "synced_h": h["synced"],
+                        "sync_within_target": h["synced"] > 0 and h["close"] >= h["synced"],
                         "parts": len(parts), "parts_failed": sum(not r.get("passed") for r in parts)})
+
+    for a, b in sorted({tuple(sorted(p)) for p in pairs}):
+        if a in footage or b in footage:
+            paired |= {a, b}
+            add(a, b, (a, b))
     for x in sorted(set(footage) - paired):
-        spans = merge(s for r in footage[x] for s in _wall_spans(r, "all"))
-        if spans:
-            out.append({"a": x, "b": None, "day": day_of(spans[-1][0]), "recorded_h": {x: _hours(spans)}, "both_h": 0.0, "usable_h": 0.0,
-                        "calibrated_h": 0.0, "synced_h": 0.0, "syncs": 0, "sync_within_target": False,
-                        "parts": len(footage[x]), "parts_failed": sum(not r.get("passed") for r in footage[x])})
+        add(x, None, (x,))
     return sorted(out, key=lambda d: (d["day"], d["a"]), reverse=True)
-
-

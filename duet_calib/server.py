@@ -71,15 +71,16 @@ class App:
           - untouched longer and OLDER than that last report: superseded, skipped,
             exactly like a superseded error."""
         now = utcnow().timestamp()
-        last_filed = max((parse_iso(r["_meta"]["processed_utc"]).timestamp() for r in self.store.reports(serial)
-                          if r["_meta"].get("processed_utc")), default=0.0)
+        last_filed = max((r["_meta"].get("arrived") or parse_iso(r["_meta"]["processed_utc"]).timestamp()
+                          for r in self.store.reports(serial) if r["_meta"].get("processed_utc")), default=0.0)
         out = []
         for s in sessions:
             if serial not in s["serials"] or s["state"] == "done" or s.get("kind") == "work":
                 continue                                    # hours of footage must not hold up "can I record?"
             if s["state"] == "clock":
                 # Its recording time is wrong, so "newer" is judged by when things reached the dock.
-                if last_filed < _last_touch(s, now):
+                # Its partner in a sync is not to blame and keeps its own screen.
+                if serial in s["clock_serials"] and last_filed <= (s["arrived"] or now):
                     out.append(s)
                 continue
             if s["state"] == "new" and not settings.get("auto_process"):
@@ -326,7 +327,8 @@ def make_handler(app: App):
             origin = self.headers.get("Origin")
             if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
                 return self._error(403, "cross-origin request refused")
-            if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            # The dock PC's own browser comes from localhost, or from the very address it is talking to.
+            if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1", self.connection.getsockname()[0]):
                 return self._error(403, "settings and processing can only be changed on the dock PC itself")
             self._dispatch("POST")
 
@@ -392,6 +394,8 @@ def make_handler(app: App):
 
         def post_run(self):
             key = self._body().get("key")
+            app.proc.scan()
+            app.proc.arrived_now(key)
             app.proc.scan()
             self._json(app.proc.enqueue(key))
 
