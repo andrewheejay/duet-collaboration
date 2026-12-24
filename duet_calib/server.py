@@ -11,7 +11,12 @@ API (all JSON)
   POST /api/run        {"key": ...}       process an inbox session now
   POST /api/settings   {...}              change settings
   GET  /api/assets/board.pdf | sync.html | tags.pdf   printable board, phone sync page, headband tags
-  GET  /kiosk[?serials=A,B]               full-screen worker view for a dock station
+  GET  /api/footage                       work footage: each part, and usable hours per pair and day
+  GET  /api/footage/<serial>/<id>         one raw footage report (download)
+  GET  /kiosk[?serials=A,B][&lang=ne|bn]  full-screen worker view for a dock station
+  GET  /sync                              the phone sync page, opened directly
+
+Every screen on the network can look; only the dock PC itself can change settings or start work.
 """
 from __future__ import annotations
 
@@ -27,9 +32,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .fleet import (PAIR_KINDS, SESSION_STATES, UNREADABLE, Store, certificate, classify, headset_status, iso, parse_iso, to_jsonable,
+from .fleet import (PAIR_KINDS, SESSION_STATES, UNREADABLE, Store, certificate, classify, headset_status, iso, known_pairs, parse_iso, to_jsonable,
                     utcnow, windows, worker_state)
 from .jobs import Processor
+from .footage import pair_days
+from .site import backup_list, health, is_backed_up, lock
 from .tagplan import DEFAULT_TAG_MM, NO_FREE_ID
 
 WEB = Path(__file__).parent / "web"
@@ -64,9 +71,16 @@ class App:
           - untouched longer and OLDER than that last report: superseded, skipped,
             exactly like a superseded error."""
         now = utcnow().timestamp()
+        last_filed = max((parse_iso(r["_meta"]["processed_utc"]).timestamp() for r in self.store.reports(serial)
+                          if r["_meta"].get("processed_utc")), default=0.0)
         out = []
         for s in sessions:
-            if serial not in s["serials"] or s["state"] == "done":
+            if serial not in s["serials"] or s["state"] == "done" or s.get("kind") == "work":
+                continue                                    # hours of footage must not hold up "can I record?"
+            if s["state"] == "clock":
+                # Its recording time is wrong, so "newer" is judged by when things reached the dock.
+                if last_filed < _last_touch(s, now):
+                    out.append(s)
                 continue
             if s["state"] == "new" and not settings.get("auto_process"):
                 continue                                    # "new" only moves when auto is on
@@ -121,6 +135,24 @@ class App:
             serials.update(s["serials"])
         return serials
 
+    def footage(self) -> dict:
+        foot = self.store.footage()
+        pairs = {p["a"] + "__" + p["b"]: p for p in self.store.pairs()}
+        saved = backup_list(self.store.root)
+        good = {s: [r for r in rs if r["_meta"].get("kind") == "work"] for s, rs in foot.items()}
+        parts = []
+        for serial, reps in good.items():
+            for r in reps:
+                files = [Path(f) for f in (r["_meta"].get("files") or {}).get(serial, {}).values()]
+                parts.append({"serial": serial, "id": r["_meta"]["id"], "tag": r["_meta"].get("tag"), "recorded_utc": r["_meta"]["recorded_utc"],
+                              "time_source": r["_meta"].get("time_source"), "verdict": r.get("verdict"), "reasons": r.get("reasons", []),
+                              "notes": r.get("notes", []), "duration_s": r.get("duration_s", 0), "usable_s": r.get("usable_s", 0),
+                              "hands": r.get("hands"), "backed_up": bool(files) and all(is_backed_up(saved.get(f.name), f) for f in files)})
+        parts.sort(key=lambda r: (r["recorded_utc"], r["serial"]), reverse=True)
+        known = known_pairs(self.store)
+        return {"days": pair_days(good, known, self.store.reports, lambda a, b: (pairs.get(f"{a}__{b}") or {"syncs": []})["syncs"]),
+                "parts": parts, "unreadable": [r[UNREADABLE] for rs in foot.values() for r in rs if r["_meta"].get("kind") == UNREADABLE]}
+
     def state(self) -> dict:
         sessions = self.proc.snapshot()
         pairs = self.store.pairs()
@@ -140,6 +172,7 @@ class App:
         return {
             "tag_problem": tag_problem,
             "now": iso(utcnow()),
+            "health": health(self),
             "inbox": str(self.inbox),
             "settings": settings,
             "session_states": SESSION_STATES,
@@ -233,6 +266,9 @@ ROUTES = [
     ("GET", re.compile(rf"^/api/reports/{SERIAL}/([A-Za-z0-9_-]+)$"), "get_report"),
     ("GET", re.compile(r"^/api/assets/(board\.pdf|sync\.html|tags\.pdf)$"), "get_asset"),
     ("POST", re.compile(r"^/api/run$"), "post_run"),
+    ("GET", re.compile(r"^/api/footage$"), "get_footage"),
+    ("GET", re.compile(r"^/api/footage/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$"), "get_footage_report"),
+    ("GET", re.compile(r"^/sync/?$"), "get_sync_page"),
     ("POST", re.compile(r"^/api/settings$"), "post_settings"),
 ]
 
@@ -290,11 +326,29 @@ def make_handler(app: App):
             origin = self.headers.get("Origin")
             if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host"):
                 return self._error(403, "cross-origin request refused")
+            if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return self._error(403, "settings and processing can only be changed on the dock PC itself")
             self._dispatch("POST")
 
         # routes ----------------------------------------------------------
         def get_state(self):
             self._json(app.state())
+
+        def get_footage(self):
+            self._json(app.footage())
+
+        def get_footage_report(self, serial, rid):
+            serial = serial.upper()
+            p = app.store.footage_dir(serial) / f"{rid}.json"
+            if not p.is_file():
+                raise FileNotFoundError("no such report")
+            self._send(200, p.read_bytes(), "application/json",
+                       {"Content-Disposition": f'attachment; filename="{serial}_{rid}.json"'})
+
+        def get_sync_page(self):
+            from .sync import write_sync_page
+            with tempfile.TemporaryDirectory() as tmp:
+                self._send(200, write_sync_page(Path(tmp) / "s.html").read_bytes(), "text/html; charset=utf-8")
 
         def get_headset(self, serial):
             self._json(app.headset(serial.upper()))
@@ -366,9 +420,11 @@ def make_handler(app: App):
 
 
 def serve(data: str, inbox: str | None, host: str = "127.0.0.1", port: int = 8765) -> None:
+    Path(data).mkdir(parents=True, exist_ok=True)
+    held = lock(data)       # kept until the process ends
     app = App(data, inbox)
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))   # before the workers: a taken port must stop here
     app.proc.start()
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
     print(f"Duet calibration dashboard on http://{host}:{port}")
     print(f"  inbox: {app.inbox}   (the dock uploads clips here)")
     print(f"  data:  {app.store.root}")
@@ -379,3 +435,4 @@ def serve(data: str, inbox: str | None, host: str = "127.0.0.1", port: int = 876
     finally:
         app.proc.stop()
         httpd.server_close()
+        held.close()

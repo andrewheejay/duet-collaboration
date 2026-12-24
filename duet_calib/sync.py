@@ -51,7 +51,7 @@ def write_sync_page(out_html: str | Path, period_ms: float = DEFAULT_PERIOD_MS) 
     bits = _marker_bits()
     html = _SYNC_HTML.replace("__BITS__", json.dumps(bits)).replace("__PERIOD__", str(float(period_ms)))
     out = Path(out_html)
-    out.write_text(html)
+    out.write_text(html, encoding="utf-8")
     return out
 
 
@@ -190,8 +190,8 @@ def transitions(ts: np.ndarray, ucodes: np.ndarray, max_gap_s: float | None = No
 @dataclass
 class OffsetResult:
     offset_ms: float          # t_B - t_A for the same physical instant
-    std_err_ms: float         # statistical error of the offset
-    bound_ms: float           # worst case if camera and screen phase-lock: half a frame
+    std_err_ms: float         # scatter of the code changes; does NOT see a phase lock, so never use it alone
+    bound_ms: float           # half a frame of the slower camera
     rate_ppm: float           # (B clock rate / A clock rate - 1) * 1e6; noisy over 10 s
     n_transitions: int
     residual_rms_ms: float
@@ -199,6 +199,9 @@ class OffsetResult:
     code_shift: int           # how B's code numbering was aligned to A's
     notes: list[str] = field(default_factory=list)
     n_alignments: int = 1     # how many whole-cycle alignments fit; above 1 the coarse guess decided
+    fps_a: float = 0.0        # measured frame rate of each recording
+    fps_b: float = 0.0
+    expected_error_ms: float = float("inf")  # 95% of syncs filmed this way are within this (see expected_error_ms)
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
@@ -265,6 +268,13 @@ def estimate_offset(
     _, shift, common, ta, tb = best
 
     notes = []
+    # A code change is only known to lie between two frames, so the offset read from one change can
+    # be off by up to half a frame of each camera, in either direction. Everything inside that is a
+    # valid reading and must stay in the mean; only a misread code lands outside it. (A tighter
+    # limit throws away one whole side when the two cameras run at the same rate, and shifts the
+    # answer by up to half a frame.)
+    frame_a, frame_b = float(np.median(np.diff(ts_a))), float(np.median(np.diff(ts_b)))
+    honest = 1.05 * max(frame_a, frame_b)
     # Robust fit with one round of outlier rejection.
     keep = np.ones(len(common), bool)
     for _ in range(2):
@@ -281,7 +291,7 @@ def estimate_offset(
             pred = ta + offset_center
         resid = tb - pred
         mad = np.median(np.abs(resid[keep] - np.median(resid[keep]))) + 1e-9
-        new_keep = np.abs(resid - np.median(resid[keep])) < max(5 * 1.4826 * mad, 0.004)
+        new_keep = np.abs(resid - np.median(resid[keep])) < max(5 * 1.4826 * mad, honest)
         if new_keep.sum() == keep.sum():
             break
         keep = new_keep
@@ -309,7 +319,7 @@ def estimate_offset(
     return OffsetResult(
         offset_ms=offset * 1000.0,
         std_err_ms=se * 1000.0,
-        bound_ms=0.5 * float(max(np.median(np.diff(ts_a)), np.median(np.diff(ts_b)))) * 1000.0,
+        bound_ms=0.5 * max(frame_a, frame_b) * 1000.0,
         rate_ppm=(slope - 1.0) * 1e6,
         n_transitions=n,
         residual_rms_ms=rms * 1000.0,
@@ -317,7 +327,42 @@ def estimate_offset(
         code_shift=int(shift),
         notes=notes,
         n_alignments=n_alignments,
+        fps_a=1.0 / frame_a,
+        fps_b=1.0 / frame_b,
+        expected_error_ms=expected_error_ms(1.0 / frame_a, 1.0 / frame_b, span, period_ms, n_used=n),
     )
+
+
+def expected_error_ms(fps_a: float, fps_b: float, span_s: float, period_ms: float = DEFAULT_PERIOD_MS,
+                      screen_hz: tuple = (60.0, 120.0), trials: int = 200, n_used: int | None = None) -> float:
+    """How far off a sync filmed at these frame rates can be: 95% of them are closer than this.
+
+    The scatter inside one recording cannot show this. A phone redraws 60 or 120 times a
+    second, so a camera at exactly 30 or 60 fps catches the code changes at the same few
+    points of its frame every time, and the mean keeps the same error however long the
+    workers look. A rate that is not a clean fraction of 60 (29 or 59 fps) slides past the
+    screen and averages out. So the recording is replayed here with random starting points
+    and the error is counted; the worse of the two common screens is returned.
+    ``n_used`` is how many code changes were really read, when some were missed."""
+    period, exposure = period_ms / 1000.0, 0.008
+    rng = np.random.default_rng(0)      # same rates in, same number out
+    n = max(int(span_s / period), 2)
+    worst = 0.0
+    for hz in screen_hz:
+        start = rng.uniform(0, 600, (trials, 1))
+        change = np.ceil((np.floor(start / period) + 1 + np.arange(n)) * period * hz - 1e-6) / hz
+        read = []
+        for fps in (fps_a, fps_b):
+            phase = rng.uniform(0, 1 / fps, (trials, 1))
+            # Within the exposure of one frame both codes are on the sensor and either can win.
+            seen = change - exposure / 2 + rng.uniform(-exposure / 2, exposure / 2, change.shape)
+            first = np.ceil((seen - phase) * fps)
+            read.append(phase + (first - 0.5) / fps)
+        used = rng.random(change.shape) < min((n_used or n) / n, 1.0)
+        used[:, 0] = True
+        err = np.abs(np.average(read[1] - read[0], axis=1, weights=used))
+        worst = max(worst, float(np.percentile(err, 95)))
+    return worst * 1000.0
 
 
 

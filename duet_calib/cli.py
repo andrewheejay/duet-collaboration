@@ -349,7 +349,53 @@ def cmd_demo(a):
 
 def cmd_serve(a):
     from .server import serve
-    serve(a.data, a.inbox, a.host, a.port)
+    try:
+        serve(a.data, a.inbox, a.host, a.port)
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None
+
+
+def cmd_doctor(a):
+    from .site import doctor
+    rows = doctor(Path(a.data), Path(a.inbox) if a.inbox else None)
+    for r in rows:
+        print(f"  {'ok ' if r['ok'] else 'FIX' if r['ok'] is False else ' - '}  {r['name']}: {r['text']}")
+    bad = sum(r["ok"] is False for r in rows)
+    print("Ready." if not bad else f"{bad} thing{'s' if bad > 1 else ''} to fix before the site opens.")
+    raise SystemExit(1 if bad else 0)
+
+
+def cmd_footage(a):
+    from .footage import check_footage
+    files = {"SBS": a.sbs, "SBS_ts": a.timestamps} if a.sbs else {
+        "L": a.left, "R": a.right, "L_ts": a.left_timestamps, "R_ts": a.right_timestamps}
+    if not a.sbs and not (a.left and a.right):
+        raise SystemExit("give --left and --right, or --sbs")
+    files["imu"] = a.imu
+    rep = check_footage({k: v for k, v in files.items() if v}, hand_model=a.hand_model)
+    print(f"{rep['verdict'].upper()}: {rep['usable_s'] / 60:.1f} of {rep['duration_s'] / 60:.1f} min usable")
+    for line in rep["reasons"] + rep["notes"]:
+        print("  -", line)
+    if a.out:
+        _write(a.out, rep)
+    raise SystemExit(0 if rep["passed"] else 1)
+
+
+def cmd_backup(a):
+    from .site import backup
+    data = Path(a.data)
+    r = backup(data, Path(a.inbox) if a.inbox else data / "inbox", Path(a.to))
+    print(f"{r['copied']} files copied and read back, {r['already']} were already there. Reports: {r['reports']}")
+    for line in r["skipped"]:
+        print("  skipped", line)
+    if r["failed"]:
+        raise SystemExit(f"{len(r['failed'])} files were NOT backed up. Do not wipe any card or delete any clip yet")
+
+
+def cmd_site_kit(a):
+    from .site import site_kit
+    out = site_kit(Path(a.out), a.platform, a.python)
+    print(f"wrote {out}. Copy the whole folder to a USB stick. At the site, run install.{'bat' if a.platform == 'windows' else 'sh'}")
     return 0
 
 
@@ -460,6 +506,28 @@ def main(argv=None) -> int:
     v.add_argument("--host", default="127.0.0.1", help="use 0.0.0.0 to open it to the local network")
     v.add_argument("--port", type=int, default=8765)
     v.set_defaults(fn=cmd_serve)
+
+    r = sub.add_parser("doctor", help="check a dock PC before a site opens")
+    r.add_argument("--data", default="duet_data")
+    r.add_argument("--inbox", help="folder the dock uploads to (default: <data>/inbox)")
+    r.set_defaults(fn=cmd_doctor)
+
+    w = sub.add_parser("footage", help="check one recorded part of work footage")
+    for flag in ("--left", "--right", "--sbs", "--timestamps", "--left-timestamps", "--right-timestamps", "--imu", "--hand-model", "--out"):
+        w.add_argument(flag)
+    w.set_defaults(fn=cmd_footage)
+
+    u = sub.add_parser("backup", help="copy clips and reports to another disk and read every copy back")
+    u.add_argument("--data", default="duet_data")
+    u.add_argument("--inbox", help="folder the dock uploads to (default: <data>/inbox)")
+    u.add_argument("--to", required=True, help="folder on the other disk")
+    u.set_defaults(fn=cmd_backup)
+
+    q = sub.add_parser("site-kit", help="pack an installer that needs no internet at the site")
+    q.add_argument("--out", required=True)
+    q.add_argument("--platform", choices=["windows", "linux", "mac"], required=True)
+    q.add_argument("--python", default="3.12", help="Python version on the dock PC")
+    q.set_defaults(fn=cmd_site_kit)
 
     f = sub.add_parser("demo-fleet", help="fill an inbox with two days of synthetic uploads from three headsets")
     f.add_argument("--inbox", default="duet_data/inbox")

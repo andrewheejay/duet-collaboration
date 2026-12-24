@@ -8,6 +8,7 @@ const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? "�
 let STATE = null;
 let route = { name: "fleet" };
 let headsetCache = {};
+let FOOTAGE = null;
 
 /* ---------------------------------------------------------------- icons */
 const ICON = {
@@ -28,7 +29,7 @@ const WINDOW_TONE = {
   certified: ["good", "check", "Certified"], affected: ["critical", "x", "Affected"], unverified: ["warning", "alert", "Unverified"],
   open: ["neutral", "dot", "Open"], uncalibrated: ["serious", "alert", "Uncalibrated"],
 };
-const KIND_LABEL = { calib: "Full calibration", check: "Drift check", sync: "Pair sync", pose: "Pair pose check" };
+const KIND_LABEL = { calib: "Full calibration", check: "Drift check", sync: "Pair sync", pose: "Pair pose check", work: "Work footage" };
 
 function sessionPill(s) {
   // The backend sends every state it can emit (fleet.SESSION_STATES); anything
@@ -407,6 +408,55 @@ function viewPairs() {
   }).join("")}</div>`;
 }
 
+/* -------------------------------------------------------------- footage */
+const VERDICT = { good: ["good", "check", "Good"], warn: ["warning", "alert", "Look"], fail: ["critical", "x", "Problem"] };
+function viewFootage() {
+  const f = FOOTAGE;
+  if (!f) return `<p class="muted">Loading…</p>`;
+  const waiting = STATE.sessions.filter((s) => s.kind === "work" && s.state !== "done");
+  const head = `<div class="page-head"><div><h1>Footage</h1><p>How much of what was recorded can be used. Look here before any card is wiped.</p></div></div>`;
+  if (!f.parts.length && !waiting.length) {
+    return `${head}<div class="card empty"><h2>No work footage yet</h2><p>Name the parts of a shift like <code>HB-0041_work_d2am-01_L.mp4</code> and <code>_R.mp4</code>, with a <code>.ts.csv</code> each.</p></div>`;
+  }
+  const h = (v) => `${(v || 0).toFixed(1)} h`;
+  const days = f.days.map((d) => {
+    const solo = !d.b;
+    const steps = [d.both_h, d.usable_h, d.calibrated_h, d.synced_h];
+    const why = solo ? "This headset has no partner on file. Do a pair sync, or list the pair in the settings"
+      : d.both_h < 0.8 * Math.max(...Object.values(d.recorded_h)) ? "One headset recorded much less than the other"
+      : d.usable_h < 0.8 * d.both_h ? "Too much covered, dark, still or broken footage; see the parts below"
+      : d.calibrated_h < 0.8 * d.usable_h ? "A board check is missing before or after, or one failed"
+      : !d.syncs ? "No good pair sync that day" : !d.sync_within_target ? "Clocks matched, but not to within 5 ms; see Pairs" : "";
+    return `<tr><td class="num">${esc(d.day)}</td><td class="mono">${esc(solo ? d.a : d.a + " + " + d.b)}</td>
+      <td class="num">${Object.values(d.recorded_h).map(h).join(" / ")}</td>${steps.map((v, i) => `<td class="num">${i === 3 ? `<b>${h(v)}</b>` : h(v)}</td>`).join("")}
+      <td class="num">${d.parts_failed ? `<span class="bad-mark">${d.parts_failed} of ${d.parts}</span>` : `0 of ${d.parts}`}</td><td class="small">${esc(why)}</td></tr>`;
+  }).join("");
+  const mins = (x) => `${(x / 60).toFixed(x < 600 ? 1 : 0)} min`;
+  const rows = f.parts.slice(0, 300).map((r) => `<tr><td>${pill(...(VERDICT[r.verdict] || ["neutral", "dot", "Unknown"]))}</td>
+    <td class="mono">${esc(r.serial)}</td><td class="mono small">${esc(r.tag || "–")}</td><td class="num">${esc(when(r.recorded_utc))}</td>
+    <td class="num">${mins(r.usable_s)} of ${mins(r.duration_s)}</td>
+    <td class="num">${r.hands && r.hands.measured ? Math.round(r.hands.in_view * 100) + "%" : `<span class="muted" data-tip="${esc((r.hands && r.hands.why) || "not looked for")}">not checked</span>`}</td>
+    <td>${r.backed_up ? pill("good", "check", "Yes") : pill("neutral", "dot", "No")}</td>
+    <td class="small" style="min-width:280px">${r.reasons.map((x) => `<div style="color:var(--critical-ink)">${esc(x)}</div>`).join("")}${r.notes.map((x) => `<div class="muted">${esc(x)}</div>`).join("")}</td>
+    <td class="no-print"><a class="small" href="/api/footage/${encodeURIComponent(r.serial)}/${encodeURIComponent(r.id)}">JSON</a></td></tr>`).join("");
+  return `${head}<div class="stack">
+    ${waiting.length ? `<div class="card"><h2>Being checked</h2>${sessionTable(waiting)}</div>` : ""}
+    ${f.unreadable.map((x) => `<p class="bad-mark small">Report file ${esc(x)} could not be read. Press Rerun on that clip in the Inbox.</p>`).join("")}
+    ${days ? `<div class="card"><h2>Hours per pair and day</h2>
+      <p class="muted small" style="margin-top:-6px">Each column keeps only what passed the one before it, so the biggest drop is the thing to fix. The last one is the number to count.</p>
+      <div style="overflow-x:auto"><table class="nowrap"><thead><tr><th class="num">Day</th><th>Pair</th><th class="num">Recorded</th><th class="num">Both at once</th><th class="num">Usable</th><th class="num">Calibrated</th><th class="num">Synced</th><th class="num">Problem parts</th><th>Biggest loss</th></tr></thead><tbody>${days}</tbody></table></div></div>` : ""}
+    ${rows ? `<div class="card"><h2>Recorded parts</h2><div style="overflow-x:auto"><table class="nowrap"><thead><tr><th>Result</th><th>Headset</th><th>Part</th><th class="num">Recorded</th><th class="num">Usable</th><th class="num">Hands seen</th><th>Backed up</th><th>Notes</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      ${f.parts.length > 300 ? `<p class="small muted">Showing the newest 300 of ${f.parts.length}.</p>` : ""}</div>` : ""}
+  </div>`;
+}
+
+function renderHealth() {
+  const el = $("#health"), items = STATE.health || [];
+  const html = items.map((i) => `<p class="${i.level === "stop" ? "stop" : ""}">${esc(i.text)}.</p>`).join("");
+  if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  el.hidden = !items.length;
+}
+
 /* ---------------------------------------------------------------- setup */
 function viewSetup() {
   const s = STATE.settings;
@@ -437,19 +487,20 @@ function viewSetup() {
     <div class="card"><h2>Worker screen</h2>
       <p class="small">A full-screen view for a tablet or TV at the dock: one colour and one instruction per headset, no numbers. It chimes when a headset needs attention (tap "Sound off" once to turn sound on).</p>
       <div class="row"><a class="btn" href="/kiosk" target="_blank" rel="noopener">Open worker screen</a></div>
-      <p class="small muted">One screen per station: <code>/kiosk?serials=HB-0041,HB-0042&amp;station=Line%202</code></p></div>
+      <p class="small muted">One screen per station: <code>/kiosk?serials=HB-0041,HB-0042&amp;station=Line%202</code>. Add <code>&amp;lang=ne</code> for Nepali or <code>&amp;lang=bn</code> for Bengali (first drafts; have a native speaker read them before use).</p></div>
     <div class="card"><h2>Field routine</h2><ol class="routine">
       <li><b>New headset, after a drop, or after a failed check:</b> full calibration, six board poses (2 min).</li>
       <li><b>Every shift start and end:</b> both workers look at the sync page for 10 s, look at each other's headsets for 5 s, then hold the board in front of each headset for 20 s.</li>
       <li><b>Dock the headsets.</b> Results appear here in about a minute.</li></ol></div>
     <div class="card"><h2>Upload file names</h2>
-      <pre class="naming mono">&lt;SERIAL&gt;_&lt;calib|check|sync|pose&gt;[_&lt;tag&gt;]_&lt;L|R|SBS&gt;.mp4
+      <pre class="naming mono">&lt;SERIAL&gt;_&lt;calib|check|sync|pose|work&gt;[_&lt;tag&gt;]_&lt;L|R|SBS&gt;.mp4
 &lt;same name&gt;.ts.csv
 
 HB-0042_calib_L.mp4
 HB-0042_check_d2start_R.mp4
 HB-0041_sync_d2start_L.mp4
-HB-0041_pose_d2start_L.mp4</pre>
+HB-0041_pose_d2start_L.mp4
+HB-0041_work_d2am-01_L.mp4      (+ HB-0041_work_d2am-01.imu.csv)</pre>
       <p class="small muted">Tags have no underscores. Two headsets with sync (or pose) clips under the same tag are one pair; if two pairs would share a tag, give each pair its own (or list the pairs in settings). Each sidecar starts with <code># wall_clock_at_start_ns=…</code> so results land at the right time.</p></div>
   </div></div>`;
 }
@@ -514,17 +565,18 @@ function parseRoute() {
   const h = location.hash.replace(/^#\/?/, "");
   const [a, b] = h.split("/");
   if (a === "headset" && b) return { name: "headset", serial: decodeURIComponent(b) };
-  if (["inbox", "pairs", "setup"].includes(a)) return { name: a };
+  if (["inbox", "pairs", "footage", "setup"].includes(a)) return { name: a };
   return { name: "fleet" };
 }
 
 function render() {
   if (!STATE) return;
+  renderHealth();
   // Don't re-render a form the user is typing in.
   if (route.name === "setup" && document.activeElement && document.activeElement.closest("#settings, #tagform")) return;
   const v = $("#view");
   const html = route.name === "headset" ? viewHeadset(route.serial) : route.name === "inbox" ? viewInbox()
-    : route.name === "pairs" ? viewPairs() : route.name === "setup" ? viewSetup() : viewFleet();
+    : route.name === "pairs" ? viewPairs() : route.name === "footage" ? viewFootage() : route.name === "setup" ? viewSetup() : viewFleet();
   if (v._html !== html) {
     const open = [...v.querySelectorAll("details[open]")].length;
     v.innerHTML = html;
@@ -557,6 +609,11 @@ async function refresh() {
       const detail = await api(`/api/headsets/${encodeURIComponent(serial)}`, { signal: ctl.signal });
       if (ctl.signal.aborted) throw new Error("no answer");
       headsetCache[serial] = detail;
+    }
+    if (route.name === "footage") {
+      const footage = await api("/api/footage", { signal: ctl.signal });
+      if (ctl.signal.aborted) throw new Error("no answer");
+      FOOTAGE = footage;
     }
     $("#conn").className = "conn";
     $("#conn").textContent = "live";

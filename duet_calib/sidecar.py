@@ -22,7 +22,11 @@ _META_RE = re.compile(r"^#\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)")
 
 def read_sidecar(path: str | Path) -> tuple[np.ndarray, dict[str, str]]:
     """(timestamps in seconds, ``# key=value`` metadata). Raises ValueError if empty."""
-    raw = [l.strip() for l in Path(path).read_text().splitlines()]
+    return _parse(Path(path).read_text(encoding="utf-8", errors="replace"), path)
+
+
+def _parse(text: str, path) -> tuple[np.ndarray, dict[str, str]]:
+    raw = [l.strip() for l in text.splitlines()]
     meta = {m[1]: m[2] for m in map(_META_RE.match, raw) if m}
     lines = [l for l in raw if l and not l.startswith("#")]
     if not lines:
@@ -48,9 +52,25 @@ def read_sidecar(path: str | Path) -> tuple[np.ndarray, dict[str, str]]:
 def sidecar_anchor(path: str | Path) -> tuple[int, int] | None:
     """(wall_clock_at_start_ns, first host timestamp in ns), or None if either is missing."""
     try:
-        t, meta = read_sidecar(path)
-        wall = int(meta["wall_clock_at_start_ns"])
-    except (OSError, ValueError, KeyError):
+        with open(path, "rb") as fh:
+            head = fh.read(HEAD_BYTES)
+        if len(head) == HEAD_BYTES:
+            # Both numbers are at the top, and a 30-minute sidecar has 54,000 rows: the inbox is
+            # looked through every few seconds, so only the top is read. The last line may be cut.
+            try:
+                found = _anchor(*_parse(head[:head.rfind(b"\n") + 1].decode("utf-8", "replace"), path))
+                if found:
+                    return found
+            except (ValueError, KeyError, IndexError):
+                pass    # a long header: read it all
+        return _anchor(*read_sidecar(path))
+    except (OSError, ValueError, KeyError, IndexError):
         return None
+
+
+HEAD_BYTES = 4096
+
+
+def _anchor(t: np.ndarray, meta: dict[str, str]) -> tuple[int, int] | None:
     ok = t[np.isfinite(t)]
-    return (wall, int(round(float(ok[0]) * 1e9))) if len(ok) else None
+    return (int(meta["wall_clock_at_start_ns"]), int(round(float(ok[0]) * 1e9))) if len(ok) else None

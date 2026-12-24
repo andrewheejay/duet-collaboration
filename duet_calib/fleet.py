@@ -14,8 +14,11 @@ headset it came from, what the clip is for, and which camera::
     HB-0042_check_d2start_R.mp4    HB-0042_check_d2start_R.ts.csv
     HB-0041_sync_d2start_L.mp4     (sync needs the left camera only)
     HB-0041_pose_d2start_L.mp4     HB-0041_pose_d2start_R.mp4
+    HB-0041_work_d2am-01_L.mp4     HB-0041_work_d2am-01_R.mp4   (+ HB-0041_work_d2am-01.imu.csv)
 
-``kind`` is calib, check, sync or pose. ``cam`` is L, R or SBS (one
+``kind`` is calib, check, sync, pose or work. ``work`` is the footage itself,
+one session per recorded part (the headset starts a new file every 30 minutes);
+see ``footage.py``. ``cam`` is L, R or SBS (one
 side-by-side video). ``tag`` is free text without underscores; two headsets
 whose sync (or pose) clips share a tag are treated as one pair session.
 (This ``tag`` is a label in the file name. The AprilTag on a headband is
@@ -46,6 +49,7 @@ import logging
 import math
 import os
 import re
+import time
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,7 +59,7 @@ from .tagplan import DEFAULT_TAG_MM, HEADBAND_IDS, assign_tags
 
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi"}
 NAME_RE = re.compile(
-    r"^(?P<serial>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<kind>calib|check|sync|pose)(?:_(?P<tag>[A-Za-z0-9-]+))?_(?P<cam>L|R|SBS)$",
+    r"^(?P<serial>[A-Za-z0-9][A-Za-z0-9-]*)_(?P<kind>calib|check|sync|pose|work)(?:_(?P<tag>[A-Za-z0-9-]+))?_(?P<cam>L|R|SBS)$",
     re.IGNORECASE,
 )
 SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")   # \Z, not $: "$" also matches before a trailing newline
@@ -70,9 +74,15 @@ SESSION_STATES = {
     "waiting": ("neutral", "clock", "Waiting for calibration"),
     "error": ("critical", "alert", "Could not process"),
     "stalled": ("critical", "alert", "Upload stalled"),
+    "clock": ("critical", "clock", "Headset clock wrong"),
 }
 
-KIND_ORDER = {"calib": 0, "check": 1, "sync": 2, "pose": 3}
+# A recording time outside this range means the headset's clock was reset or never set. Every window,
+# hour count and pair match is built on that time, so such a clip is stopped, not filed under a wrong date.
+CLOCK_FLOOR = _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc)
+CLOCK_AHEAD = _dt.timedelta(minutes=10)
+
+KIND_ORDER = {"calib": 0, "check": 1, "sync": 2, "pose": 3, "work": 4}
 PAIR_KINDS = ("sync", "pose")   # recorded by two headsets together; grouped by tag, filed under the pair
 
 
@@ -119,8 +129,18 @@ def write_json(path: Path, data, allow_nan: bool = True) -> None:
     text = json.dumps(data, indent=2, default=to_jsonable, allow_nan=allow_nan)   # before any file is touched
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)  # atomic, so the UI never reads half a file
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())   # on the disk before it takes the old file's place: a power cut leaves the old one or the new one
+    for wait in (0.05, 0.2, 0.5, None):
+        try:
+            os.replace(tmp, path)  # atomic, so the UI never reads half a file
+            return
+        except PermissionError:    # Windows: a virus scanner or a reader has the old file open for a moment
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 # --------------------------------------------------------------------------
@@ -129,8 +149,31 @@ def write_json(path: Path, data, allow_nan: bool = True) -> None:
 def read_sidecar_anchor(ts_path: Path) -> tuple[int, int] | None:
     """(wall_clock_at_start_ns, first host timestamp in ns) from a headset sidecar, if present.
 
-    Parsed by the same code that loads frame timestamps, so units always agree."""
-    return sidecar_anchor(ts_path)
+    Parsed by the same code that loads frame timestamps, so units always agree.
+    Remembered per file until it changes: the inbox is looked through every 5 s."""
+    try:
+        st = os.stat(ts_path)
+    except OSError:
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _ANCHORS.get(str(ts_path))
+    if hit is None or hit[0] != sig:
+        if len(_ANCHORS) > 100_000:
+            _ANCHORS.clear()
+        hit = _ANCHORS[str(ts_path)] = (sig, sidecar_anchor(ts_path))
+    return hit[1]
+
+
+_ANCHORS: dict[str, tuple[tuple, tuple[int, int] | None]] = {}
+
+
+def clock_problem(recorded: _dt.datetime, now: _dt.datetime | None = None) -> str | None:
+    """Why a sidecar's recording time cannot be right, or None."""
+    if recorded < CLOCK_FLOOR:
+        return f"the headset's clock was wrong when it recorded this (it says {recorded:%Y-%m-%d %H:%M} UTC, so it was reset or never set)"
+    if recorded > (now or utcnow()) + CLOCK_AHEAD:
+        return f"the headset's clock was wrong when it recorded this (it says {recorded:%Y-%m-%d %H:%M} UTC, which has not happened yet)"
+    return None
 
 
 def boot_offset_s(anchor: tuple[int, int] | None) -> float | None:
@@ -156,6 +199,7 @@ class Session:
     complete: bool
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    clock: str | None = None               # why the recording time cannot be right (see clock_problem)
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -170,7 +214,10 @@ def _anchor_time(files: dict[str, Path]) -> _dt.datetime | None:
     for cam in ("L", "SBS", "R"):
         a = read_sidecar_anchor(files[cam + "_ts"]) if cam + "_ts" in files else None
         if a:
-            return _dt.datetime.fromtimestamp(a[0] / 1e9, _dt.timezone.utc)
+            try:
+                return _dt.datetime.fromtimestamp(a[0] / 1e9, _dt.timezone.utc)
+            except (OverflowError, OSError, ValueError):   # a number no calendar has: treat it as "never set"
+                return _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
     return None
 
 
@@ -235,6 +282,10 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
         ts = _sidecar_for(p)
         if ts:
             files[cam + "_ts"] = ts
+        if kind == "work":
+            imu = p.with_name(p.stem[: -len(cam) - 1] + ".imu.csv")
+            if imu.exists():
+                files["imu"] = imu
 
     units = []  # (kind, tag, files by serial): one session each
     for gkey, by_serial in groups.items():
@@ -281,12 +332,18 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
                                     "so one dropped frame will mismatch every pair after it")
 
         # When was this recorded? Prefer the sidecar wall-clock anchor.
-        recorded, source = None, "file time"
+        recorded, source, clock = None, "file time", None
         for s in serials:
-            recorded = _anchor_time(by_serial[s])
-            if recorded:
-                source = "sidecar"
-                break
+            t = _anchor_time(by_serial[s])
+            if t is None:
+                continue
+            bad = clock_problem(t)
+            if bad:
+                clock = clock or f"{s}: {bad}. Set the headset's clock, then record this again"
+            if recorded is None:
+                recorded, source = t, "sidecar"
+        if clock and kind != "work":    # work footage cannot be recorded again, so it is still looked at (footage.py says the time is wrong)
+            problems.append(clock)
         all_paths = [p for f in by_serial.values() for p in f.values()]
         if recorded is None:
             recorded = _dt.datetime.fromtimestamp(min(p.stat().st_mtime for p in all_paths), _dt.timezone.utc)
@@ -300,7 +357,7 @@ def scan_inbox(inbox: Path, known_pairs=()) -> list[Session]:
             key=key, kind=kind, serials=serials, tag=tag,
             files={s: {k: str(v) for k, v in f.items()} for s, f in by_serial.items()},
             recorded_utc=iso(recorded), time_source=source, fingerprint=h.hexdigest()[:16],
-            complete=not problems, problems=problems, warnings=warnings,
+            complete=not problems, problems=problems, warnings=warnings, clock=clock,
         ))
     sessions.sort(key=lambda s: (s.recorded_utc, KIND_ORDER[s.kind], s.key))
     return sessions
@@ -562,8 +619,39 @@ class Store:
 
     # ledger -----------------------------------------------------------
     def ledger(self) -> dict:
+        """What happened to each inbox session. A file that cannot be read (power cut, full disk) is set
+        aside and rebuilt from the reports, which hold everything in it but the error messages."""
         p = self.root / "ledger.json"
-        return json.loads(p.read_text()) if p.exists() else {}
+        with self.lock:
+            try:
+                led = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(led, dict) or not all(isinstance(e, dict) for e in led.values()):
+                    raise ValueError("not a ledger")
+                return led
+            except FileNotFoundError:
+                return {}
+            except ValueError as e:
+                aside = p.with_name(f"ledger.damaged-{utcnow():%Y%m%dT%H%M%S}.json")
+                log.error("%s cannot be read (%s): kept as %s and rebuilt from the reports", p.name, e, aside.name)
+                os.replace(p, aside)
+                led = self._ledger_from_reports()
+                write_json(p, led)
+                return led
+
+    def _ledger_from_reports(self) -> dict:
+        led = {}
+        for f in sorted(self.root.glob("*/*/*.json")):
+            try:
+                r = json.loads(f.read_text(encoding="utf-8"))
+                m = r["_meta"]
+                entry = {"fingerprint": m["fingerprint"], "state": "done", "passed": bool(r.get("passed")), "fix": classify(r),
+                         "report": f.relative_to(self.root).as_posix(), "processed_utc": m.get("processed_utc"), "error": None}
+                old = led.get(m["session_key"])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if old is None or (old["processed_utc"] or "") <= (entry["processed_utc"] or ""):
+                led[m["session_key"]] = entry
+        return led
 
     def mark(self, key: str, **entry) -> None:
         with self.lock:
@@ -594,6 +682,22 @@ class Store:
             p = folder / f"{rid}.json"
             write_json(p, data, allow_nan=False)
             return p
+
+    def footage_dir(self, serial: str) -> Path:
+        """Reports on work footage. Kept apart from ``headsets/``: they say nothing about the calibration,
+        so they can never reach the windows or the worker screen."""
+        if not SERIAL_RE.match(serial):
+            raise ValueError("bad serial")
+        return self.root / "footage" / serial
+
+    def footage(self) -> dict[str, list[dict]]:
+        """Every footage report by headset, oldest first."""
+        d = self.root / "footage"
+        out = {}
+        for sub in sorted(d.iterdir()) if d.exists() else []:
+            if sub.is_dir() and SERIAL_RE.match(sub.name):
+                out[sub.name] = sorted(self._json_files(sub), key=lambda r: r["_meta"].get("recorded_utc", ""))
+        return out
 
     def _json_files(self, d: Path) -> list[dict]:
         """Every report file in a folder. Non-reports (hidden files, other
@@ -760,7 +864,7 @@ def classify(r: dict) -> str:
         return "supervisor" if was_measured(r) else "redo"
     if kind == "sync":
         return "redo"
-    return "supervisor"
+    return "supervisor"   # a failed calibration, and work footage that cannot be used
 
 
 # --------------------------------------------------------------------------
@@ -904,16 +1008,18 @@ def worker_state(status: dict, pending: list[dict], last_sync: dict | None, supe
     sup = supervisor or "your supervisor"
     busy = any(s["state"] in ("queued", "running", "new", "incomplete") for s in pending)
     problem = any(s["state"] in ("error", "stalled") for s in pending)
+    clock = any(s["state"] == "clock" for s in pending)
     stop = lambda title, line, code="get_supervisor": {"code": code, "tone": "stop", "title": title, "line": line}
     redo = lambda code, title, line: {"code": code, "tone": "redo", "title": title, "line": line}
     RULES = [   # (applies?, screen)
         (status["fix"] == "swap",
          lambda: stop("Don't use", f"The cameras moved. Take a spare headset and give this one to {sup}.", "swap")),
+        (clock, lambda: stop("Clock is wrong", f"This headset has the wrong date or time. Give it to {sup}.", "clock")),
         (busy, lambda: {"code": "checking", "tone": "busy", "title": "Checking…",
                         "line": "Results in about a minute. Leave the headset in the dock."}),
         (status["code"] == "uncalibrated" or status["fix"] == "supervisor",
          lambda: stop("Don't use", f"Take a spare headset. Give this one to {sup}.")),
-        (problem, lambda: stop("Upload problem", f"Dock it again. If this stays, tell {sup}.")),
+        (problem, lambda: stop("Upload problem", f"Dock it again. If this stays, tell {sup}.", "upload")),
         (status["code"] == "redo", lambda: redo("redo", "Do the board check again", REDO_BOARD)),
         (last_sync is not None and not last_sync.get("passed"),
          lambda: redo("redo_sync", "Do the sync again", REDO_SYNC)),

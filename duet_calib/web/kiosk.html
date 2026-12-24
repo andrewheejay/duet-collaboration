@@ -30,6 +30,7 @@
   .row svg { width: 76px; height: 76px; flex: none; }
   .title { font-size: 44px; font-weight: 750; line-height: 1.05; }
   .line { font-size: 23px; font-weight: 500; max-width: 34ch; }
+  .en { font-size: 17px; opacity: .85; }
   .tile.stop .title, .tile.redo .title { animation: pulse 1.6s ease-in-out 3; }
   @keyframes pulse { 50% { opacity: .55; } }
   .empty { grid-column: 1 / -1; text-align: center; padding: 18vh 20px; color: var(--ink-2); font-size: 26px; }
@@ -46,8 +47,37 @@
 <div id="offline" hidden>Screen not connected<small>Tell your supervisor. Do not start recording.</small></div>
 <script>
 "use strict";
-// One colour, one instruction per headset. Text comes from the server (keyed
-// by `code`, so a translation table can be dropped in here later).
+// One colour, one instruction per headset. Text comes from the server, keyed by `code`;
+// ?lang=ne or ?lang=bn shows it in Nepali or Bengali with the English kept small underneath.
+// DRAFT TRANSLATIONS: written by a machine, not yet read by a native speaker. {s} is the supervisor's name.
+// A code missing from the table, or an unknown language, falls back to English.
+const WORDS = {
+  ne: { sup: "सुपरभाइजर", swap: ["प्रयोग नगर्नुहोस्", "क्यामेरा सरेको छ। अर्को हेडसेट लिनुहोस् र यो {s} लाई दिनुहोस्।"],
+    get_supervisor: ["प्रयोग नगर्नुहोस्", "अर्को हेडसेट लिनुहोस्। यो {s} लाई दिनुहोस्।"],
+    clock: ["घडी गलत छ", "यस हेडसेटको मिति वा समय गलत छ। यो {s} लाई दिनुहोस्।"],
+    upload: ["अपलोड भएन", "फेरि डकमा राख्नुहोस्। यो सन्देश हटेन भने {s} लाई भन्नुहोस्।"],
+    checking: ["जाँच हुँदैछ…", "करिब एक मिनेट लाग्छ। हेडसेट डकमै राख्नुहोस्।"],
+    redo: ["बोर्ड जाँच फेरि गर्नुहोस्", "बोर्डलाई अनुहारबाट २५ देखि ५५ सेमी टाढा, राम्रो उज्यालोमा, २० सेकेन्ड नहल्लाई समात्नुहोस्।"],
+    redo_sync: ["सिंक फेरि गर्नुहोस्", "दुवै जनाले १० सेकेन्ड सँगै सिंक स्क्रिन नजिकबाट हेर्नुहोस्।"],
+    redo_pose: ["साथीलाई फेरि हेर्नुहोस्", "०.५ देखि १.५ मिटर टाढा उभिएर ५ सेकेन्ड एकअर्काको हेडसेट हेर्नुहोस्, अनि दुवै डकमा राख्नुहोस्।"],
+    due: ["बोर्ड जाँच गर्नुहोस्", "बोर्डलाई हेडसेटको अगाडि २० सेकेन्ड समात्नुहोस्, अनि डकमा राख्नुहोस्।"],
+    ready: ["तयार", "रेकर्ड सुरु गर्नुहोस्।"] },
+  bn: { sup: "সুপারভাইজার", swap: ["ব্যবহার করবেন না", "ক্যামেরা সরে গেছে। অন্য একটি হেডসেট নিন এবং এটি {s}-কে দিন।"],
+    get_supervisor: ["ব্যবহার করবেন না", "অন্য একটি হেডসেট নিন। এটি {s}-কে দিন।"],
+    clock: ["ঘড়ি ভুল", "এই হেডসেটের তারিখ বা সময় ভুল। এটি {s}-কে দিন।"],
+    upload: ["আপলোড হয়নি", "আবার ডকে রাখুন। এই লেখা না গেলে {s}-কে বলুন।"],
+    checking: ["পরীক্ষা চলছে…", "প্রায় এক মিনিট লাগবে। হেডসেট ডকেই রাখুন।"],
+    redo: ["বোর্ড পরীক্ষা আবার করুন", "ভালো আলোতে বোর্ডটি মুখ থেকে ২৫ থেকে ৫৫ সেমি দূরে ২০ সেকেন্ড স্থির ধরে রাখুন।"],
+    redo_sync: ["সিঙ্ক আবার করুন", "দুজনে একসঙ্গে ১০ সেকেন্ড কাছ থেকে সিঙ্ক স্ক্রিনের দিকে তাকান।"],
+    redo_pose: ["সঙ্গীর দিকে আবার তাকান", "০.৫ থেকে ১.৫ মিটার দূরে দাঁড়িয়ে ৫ সেকেন্ড একে অপরের হেডসেটের দিকে তাকান, তারপর দুটিই ডকে রাখুন।"],
+    due: ["বোর্ড পরীক্ষা করুন", "হেডসেটের সামনে বোর্ডটি ২০ সেকেন্ড ধরে রাখুন, তারপর ডকে রাখুন।"],
+    ready: ["প্রস্তুত", "রেকর্ড শুরু করুন।"] },
+};
+const lang = WORDS[new URLSearchParams(location.search).get("lang")] || null;
+function wording(w, supervisor) {
+  const t = lang && lang[w.code];
+  return t ? { title: t[0], line: t[1].replace("{s}", supervisor || lang.sup), english: w.title } : { title: w.title, line: w.line, english: "" };
+}
 const ICONS = {
   go: '<circle cx="38" cy="38" r="34" fill="none" stroke="currentColor" stroke-width="6"/><path d="M22 39l11 11 21-24" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>',
   redo: '<path d="M58 30A22 22 0 1 0 60 44" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round"/><path d="M60 14v18H42" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>',
@@ -100,10 +130,10 @@ async function tick() {
     let hs = st.headsets.filter((h) => !only.length || only.includes(h.serial));
     hs.sort((a, b) => ORDER[a.worker.tone] - ORDER[b.worker.tone] || a.serial.localeCompare(b.serial));
     const html = hs.length ? hs.map((h) => {
-      const w = h.worker;
+      const w = h.worker, t = wording(w, st.settings.supervisor_name);
       return `<section class="tile ${w.tone}" data-code="${esc(w.code)}"><div class="serial">${esc(h.serial)}</div>
-        <div class="row"><svg viewBox="0 0 76 76" aria-hidden="true">${ICONS[w.tone]}</svg><div class="title">${esc(w.title)}</div></div>
-        <div class="line">${esc(w.line)}</div></section>`;
+        <div class="row"><svg viewBox="0 0 76 76" aria-hidden="true">${ICONS[w.tone]}</svg><div class="title">${esc(t.title)}</div></div>
+        <div class="line">${esc(t.line)}</div>${t.english ? `<div class="en">${esc(t.english)}</div>` : ""}</section>`;
     }).join("") : `<div class="empty">No headsets yet. Dock a headset to start.</div>`;
     const el = document.getElementById("tiles");
     if (el._html !== html) { el.innerHTML = html; el._html = html; }

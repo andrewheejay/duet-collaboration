@@ -1,12 +1,15 @@
 """Run inbox sessions through the engine and file the reports.
 
-One worker thread processes sessions one at a time (calibration is CPU
-heavy, and two at once would only make both slower). A watcher thread
-rescans the inbox and queues finished uploads when auto-processing is on.
+A few worker threads take the short start and end clips (a 20 s board check
+takes about 10 s, and at shift start every headset is docked at once). Work
+footage has a queue and a thread of its own, so a worker waiting at the dock is
+never stuck behind half-hour clips. A watcher thread rescans the inbox and queues
+finished uploads when auto-processing is on.
 """
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import time
@@ -19,6 +22,7 @@ from .board import BoardSpec
 from .calibrate import Thresholds, calibrate_stereo, collect_views, load_calibration
 from .check import CheckThresholds, quick_check
 from .detect import BoardDetector
+from .footage import check_footage, video_finished
 from .fleet import (Session, Store, boot_offset_s, classify, iso, known_pairs, read_sidecar_anchor, report_id,
                     scan_inbox, utcnow)
 from .io import PairingStats, iter_frames, iter_stereo
@@ -43,6 +47,8 @@ class NotReady(Exception):
     """A prerequisite is not there yet (e.g. no calibration). Not an error: wait and retry."""
 
 
+SYNC_TARGET_MS = 5.0     # the two headsets' clocks must be matched at least this well, for 95% of syncs
+
 # The one place report text for "what now" comes from, so it cannot disagree with classify().
 ACTIONS = {
     "ok": "OK to record",
@@ -51,6 +57,7 @@ ACTIONS = {
     "swap": "Recalibrate this headset before recording",
     "supervisor": "Ask a supervisor or technician",
 }
+WORK_ACTIONS = {"good": "Keep", "warn": "Keep, and look at the notes", "fail": "Tell a supervisor before the card is wiped"}
 
 
 def stamp_action(rep: dict, kind: str) -> dict:
@@ -163,6 +170,14 @@ def build_sync_report(a: str, b: str, ta, ca, tb, cb, coarse: float = 0.0, notes
                                     f"wall-clock times chose between {r.n_alignments} possible offsets {cycle:.1f} s apart")
             rep["passed"] = r.n_transitions >= 30 and r.span_s >= 5
             rep["reasons"] = [] if rep["passed"] else ["too few clean code changes; look at the sync screen together for 10 s"]
+        # The workers cannot fix a camera frame rate by looking again, so this never fails the sync.
+        # It says on the record how far this offset can be trusted, and tells the supervisor why.
+        rep["target_ms"] = SYNC_TARGET_MS
+        rep["within_target"] = bool(rep["passed"] and r.expected_error_ms <= SYNC_TARGET_MS)
+        if rep["passed"] and not rep["within_target"]:
+            rep["notes"].append(f"this offset can be up to about {r.expected_error_ms:.0f} ms off (the goal is "
+                                f"{SYNC_TARGET_MS:.0f} ms): cameras at {r.fps_a:.4g} and {r.fps_b:.4g} fps keep step with the "
+                                "phone screen. Record sync clips at 29 or 59 fps instead of 30 or 60 to fix it")
     return stamp_action(rep, "sync")
 
 
@@ -355,16 +370,43 @@ def run_pose(session: Session, store: Store, settings: dict, progress) -> Path:
     return _file_report(store.pair_dir(a, b), rid, rep, store)
 
 
-RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync, "pose": run_pose}
+def run_work(session: Session, store: Store, settings: dict, progress) -> Path:
+    """One recorded part of a shift: is it readable, complete, lit, worn and timed?"""
+    serial = session.serials[0]
+    rep = check_footage(session.files[serial], hand_model=store.root / "models" / "palm_detection.onnx", progress=progress)
+    if session.clock:
+        rep["reasons"].insert(0, f"{session.clock.split('. ')[0]}, so this footage cannot be matched to the partner's")
+        rep.update(passed=False, verdict="fail")
+    elif session.time_source != "sidecar":
+        rep["notes"].insert(0, "the headset gave no recording time, so this footage cannot be matched to the partner's")
+        rep["verdict"] = "warn" if rep["passed"] else "fail"
+    rep["serial"], rep["action"] = serial, WORK_ACTIONS[rep["verdict"]]
+    rep["_meta"] = _meta(session, clock=session.clock)
+    # Not through _file_report: what to do with footage has its own words, and a redo is not possible.
+    return store.save_report(store.footage_dir(serial), report_id("work", session.recorded_utc, session.tag), rep)
+
+
+RUNNERS = {"calib": run_calibration, "check": run_check, "sync": run_sync, "pose": run_pose, "work": run_work}
 
 
 # --------------------------------------------------------------------------
+CUT_SHORT_AFTER_S = 600    # work footage that is still not whole this long after its last change was cut short
+SIDECAR_WAIT_S = 60        # how long a video waits for its timestamp file before it is scored without
+
+
 class Processor:
     """Job queue + worker + inbox watcher. All state is visible via ``snapshot``."""
 
-    def __init__(self, store: Store, inbox: Path, scan_every_s: float = 5.0):
+    def __init__(self, store: Store, inbox: Path, scan_every_s: float = 5.0, workers: int | None = None):
         self.store, self.inbox, self.scan_every_s = store, Path(inbox), scan_every_s
+        self.workers = workers or max(1, min(4, (os.cpu_count() or 2) - 1))
         self.q: queue.Queue[str] = queue.Queue()
+        self.footage_q: queue.Queue[str] = queue.Queue()
+        self.last_scan: float | None = None    # when the inbox was last looked through (health)
+        self.scan_error: str | None = None
+        self._first_seen: dict[str, tuple[str, float]] = {}   # key -> (fingerprint, when this version of the files first showed up)
+        self.copying: dict[str, str] = {}      # session key -> the video that is not all there yet
+        self._finished: dict[str, bool] = {}   # video path + size + time -> is it all there
         self.jobs: dict[str, dict] = {}        # session key -> live job state
         self.sessions: dict[str, Session] = {}
         self._sizes: dict[str, str] = {}       # key -> fingerprint seen on the previous scan
@@ -374,9 +416,34 @@ class Processor:
     # scanning -----------------------------------------------------------
     def scan(self) -> list[Session]:
         found = scan_inbox(self.inbox, known_pairs(self.store))
+        copying = {s.key: why for s in found if s.complete and (why := self._still_copying(s))}
         with self._lock:
+            self.copying = copying
             self.sessions = {s.key: s for s in found}
         return found
+
+    def _still_copying(self, s: Session) -> str | None:
+        """Which video of a session is not all there yet, or None. It holds back automatic processing
+        only; a person can still press Process. A size that stopped changing is no proof: some
+        copy tools reserve the whole file first, and a slow card can stall for a while."""
+        for cams in s.files.values():
+            for cam, f in cams.items():
+                if cam not in ("L", "R", "SBS"):
+                    continue
+                try:
+                    st = os.stat(f)
+                except OSError:
+                    continue
+                key = f"{f}|{st.st_size}|{st.st_mtime_ns}"
+                if not self._finished.get(key):         # a "no" is asked again: the file may be filled in without its size changing
+                    if len(self._finished) > 100_000:
+                        self._finished.clear()
+                    self._finished[key] = video_finished(f)
+                # Footage cut by a power loss never gets finished. After a while it is judged as it is.
+                gave_up = s.kind == "work" and time.time() - st.st_mtime > CUT_SHORT_AFTER_S
+                if not self._finished[key] and not gave_up:
+                    return f"{Path(f).name} is still being copied, or was cut short"
+        return None
 
     def state_of(self, s: Session, ledger: dict) -> str:
         job = self.jobs.get(s.key)
@@ -386,7 +453,9 @@ class Processor:
         e = ledger.get(s.key)
         if e and e.get("fingerprint") == s.fingerprint:
             return e.get("state", "done")
-        return "incomplete" if not s.complete else "new"
+        if s.clock and s.kind != "work":
+            return "clock"
+        return "incomplete" if not s.complete or s.key in self.copying else "new"
 
     def _auto_tick(self) -> None:
         found = self.scan()
@@ -397,14 +466,30 @@ class Processor:
             # Only queue once the upload has stopped changing for one scan.
             stable = self._sizes.get(s.key) == s.fingerprint
             self._sizes[s.key] = s.fingerprint
-            if stable and self.state_of(s, ledger) == "new":
+            seen = self._first_seen.get(s.key)
+            if seen is None or seen[0] != s.fingerprint:
+                seen = self._first_seen[s.key] = (s.fingerprint, time.monotonic())
+            state = self.state_of(s, ledger)
+            # A timestamp file often lands after its video. Without it the clip is scored on worse
+            # information and filed under the file date, so give it a while to arrive.
+            hold = s.time_source != "sidecar" and time.monotonic() - seen[1] < SIDECAR_WAIT_S
+            if stable and not hold and state == "new":
                 self.enqueue(s.key)
+            elif state == "waiting" and self._can_run_now(s):
+                self.enqueue(s.key)
+
+    def _can_run_now(self, s: Session) -> bool:
+        """Has the calibration a waiting check needs been filed since? Normally the calibration itself
+        starts it again, but with several workers it can finish in the moment before the check starts waiting."""
+        return s.complete and all(self.store.latest_passing_calibration(x, before_utc=s.recorded_utc) for x in s.serials)
 
     def _watch(self) -> None:
         while not self._stop.is_set():
             try:
                 self._auto_tick()
-            except Exception:  # never let the watcher die
+                self.last_scan, self.scan_error = time.time(), None
+            except Exception as e:  # never let the watcher die
+                self.scan_error = f"{type(e).__name__}: {e}"
                 traceback.print_exc()
             self._stop.wait(self.scan_every_s)
 
@@ -422,13 +507,13 @@ class Processor:
             j = {"key": key, "kind": s.kind, "serials": s.serials, "state": "queued", "message": "waiting",
                  "fingerprint": s.fingerprint, "fraction": 0.0, "queued_utc": iso(utcnow())}
             self.jobs[key] = j
-        self.q.put(key)
+        (self.footage_q if s.kind == "work" else self.q).put(key)
         return j
 
-    def _work(self) -> None:
+    def _work(self, q: queue.Queue) -> None:
         while not self._stop.is_set():
             try:
-                key = self.q.get(timeout=0.5)
+                key = q.get(timeout=0.5)
             except queue.Empty:
                 continue
             self._run_safely(key)
@@ -498,19 +583,23 @@ class Processor:
         """Process synchronously (used by tests and the CLI)."""
         self.scan()
         self.enqueue(key)
-        while True:  # also runs any waiting checks this one unblocks
-            try:
-                k = self.q.get_nowait()
-            except queue.Empty:
-                return self.jobs[key]
-            self._run_safely(k)
+        for q in (self.q, self.footage_q):
+            while True:  # also runs any waiting checks this one unblocks
+                try:
+                    k = q.get_nowait()
+                except queue.Empty:
+                    break
+                self._run_safely(k)
+        return self.jobs[key]
 
     def start(self) -> None:
-        """Start the worker and the watcher. The watcher always rescans (so the
+        """Start the workers and the watcher. The watcher always rescans (so the
         inbox view stays fresh); the auto_process setting decides whether it
         also queues new sessions."""
         self.scan()
-        threading.Thread(target=self._work, daemon=True, name="duet-worker").start()
+        for k in range(self.workers):
+            threading.Thread(target=self._work, args=(self.q,), daemon=True, name=f"duet-worker-{k + 1}").start()
+        threading.Thread(target=self._work, args=(self.footage_q,), daemon=True, name="duet-footage").start()
         threading.Thread(target=self._watch, daemon=True, name="duet-watch").start()
 
     def stop(self) -> None:
@@ -524,6 +613,8 @@ class Processor:
         for s in sessions:
             d = s.to_dict()
             d["state"] = self.state_of(s, ledger)
+            if d["state"] == "incomplete" and s.key in self.copying:
+                d["problems"] = d["problems"] + [self.copying[s.key]]
             led = ledger.get(s.key) if ledger.get(s.key, {}).get("fingerprint") == s.fingerprint else None
             job = self.jobs.get(s.key)
             d["job"] = job
@@ -536,6 +627,6 @@ class Processor:
 def wait_idle(p: Processor, timeout_s: float = 600) -> None:
     t0 = time.time()
     while time.time() - t0 < timeout_s:
-        if p.q.empty() and not any(j["state"] in ("queued", "running") for j in p.jobs.values()):
+        if p.q.empty() and p.footage_q.empty() and not any(j["state"] in ("queued", "running") for j in p.jobs.values()):
             return
         time.sleep(0.5)
