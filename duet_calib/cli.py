@@ -392,6 +392,27 @@ def cmd_backup(a):
         raise SystemExit(f"{len(r['failed'])} files were NOT backed up. Do not wipe any card or delete any clip yet")
 
 
+def cmd_uploader(a):
+    from .uploader import run
+    return run(a.data, a.inbox, a.port, not a.no_window, a.demo, a.only_unfinished, a.send_drive_again)
+
+
+def cmd_uploader_setup(a):
+    import getpass
+    from .cloud import Blocked, Offline, S3Cloud
+    from .uploader import config, save_setup
+    print("The key for this site. It is not shown while you type. Leave it empty to keep the one that is already here.")
+    key_id = getpass.getpass("Access key ID: ").strip()
+    save_setup(Path(a.data), a.bucket, a.region, a.site, a.prefix, key_id, getpass.getpass("Secret access key: ").strip() if key_id else "")
+    try:
+        rate = S3Cloud(config(Path(a.data))).speed()
+    except Offline as e:
+        raise SystemExit(f"Saved, but there is no connection to the store yet: {e}")
+    except Blocked as e:
+        raise SystemExit(f"Saved, but the store refused it ({e.code}): {e.detail}")
+    print(f"It works. This laptop uploads at about {rate * 8 / 1e6:.0f} Mbps, so one pair's shift (100 GB) takes about {100e9 / rate / 3600:.0f} hours.")
+
+
 def cmd_site_kit(a):
     from .site import site_kit
     out = site_kit(Path(a.out), a.platform, a.python)
@@ -522,6 +543,24 @@ def main(argv=None) -> int:
     u.add_argument("--inbox", help="folder the dock uploads to (default: <data>/inbox)")
     u.add_argument("--to", required=True, help="folder on the other disk")
     u.set_defaults(fn=cmd_backup)
+
+    t = sub.add_parser("uploader", help="open the upload app: send footage to Duet, or copy it to a drive")
+    t.add_argument("--data", default="duet_data")
+    t.add_argument("--inbox", help="folder the dock uploads to (default: <data>/inbox)")
+    t.add_argument("--port", type=int, default=8766)
+    t.add_argument("--no-window", action="store_true", help="do not open a window")
+    t.add_argument("--only-unfinished", action="store_true", help="start only if an upload was cut off (used when the computer starts)")
+    t.add_argument("--send-drive-again", action="store_true", help="a drive got lost: send what was on it again")
+    t.add_argument("--demo", nargs="?", const="normal", choices=["normal", "slow", "missing", "offline"], help="made-up headsets; nothing is sent")
+    t.set_defaults(fn=cmd_uploader)
+
+    t = sub.add_parser("uploader-setup", help="tell this laptop where to upload, and test it")
+    t.add_argument("--data", default="duet_data")
+    t.add_argument("--bucket", required=True)
+    t.add_argument("--region", required=True, help="for example ap-south-1")
+    t.add_argument("--site", required=True, help="short name of this site: letters, numbers and dashes")
+    t.add_argument("--prefix", default="", help="folder inside the bucket")
+    t.set_defaults(fn=cmd_uploader_setup)
 
     q = sub.add_parser("site-kit", help="pack an installer that needs no internet at the site")
     q.add_argument("--out", required=True)
