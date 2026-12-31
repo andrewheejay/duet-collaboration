@@ -85,11 +85,13 @@ def video_finished(path: str | Path) -> bool:
         return False
 
 
-def sha256(path: str | Path, chunk: int = 1 << 20) -> str:
+def sha256(path: str | Path, chunk: int = 1 << 20, tick=None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         while block := fh.read(chunk):
             h.update(block)
+            if tick:
+                tick(len(block))
     return h.hexdigest()
 
 

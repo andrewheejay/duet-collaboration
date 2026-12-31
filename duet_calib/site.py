@@ -118,19 +118,22 @@ class StillCopying(Exception):
     """The file changed while it was being read."""
 
 
-def _copy_checked(src: Path, dst: Path) -> str:
-    """Copy, then read the copy back from the disk. Returns its SHA-256; raises OSError if they differ."""
+def _copy_checked(src: Path, dst: Path, tick=None) -> str:
+    """Copy, then read the copy back from the disk. Returns its SHA-256; raises OSError if they differ.
+    ``tick(bytes)`` is called for every block, both while writing and while reading back; it may raise to stop."""
     part, h, before = dst.with_name(dst.name + ".part"), hashlib.sha256(), src.stat()
     with open(src, "rb") as a, open(part, "wb") as b:
         while block := a.read(1 << 20):
             h.update(block)
             b.write(block)
+            if tick:
+                tick(len(block))
         b.flush()
         os.fsync(b.fileno())
         if hasattr(os, "posix_fadvise"):     # drop it from memory, so the read below really comes from the disk
             os.posix_fadvise(b.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
     from .footage import sha256
-    if sha256(part) != h.hexdigest():
+    if (sha256(part, tick=tick) if tick else sha256(part)) != h.hexdigest():
         raise OSError(f"the copy of {src.name} does not match the original; that disk may be failing")
     st = src.stat()
     if (st.st_size, st.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
@@ -301,6 +304,9 @@ mkdir "%USERPROFILE%\duet\data\models" 2>nul
 if exist palm_detection.onnx copy /y palm_detection.onnx "%USERPROFILE%\duet\data\models\" >nul
 copy /y start.bat "%USERPROFILE%\duet\" >nul
 copy /y backup.bat "%USERPROFILE%\duet\" >nul
+copy /y upload.bat "%USERPROFILE%\duet\" >nul
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do copy /y upload.bat "%%D\Upload footage.bat" >nul
+copy /y resume-upload.bat "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\duet-upload.bat" >nul
 copy /y start.bat "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\duet-start.bat" >nul
 powercfg /change standby-timeout-ac 0
 "%USERPROFILE%\duet\app\Scripts\duetcal" doctor --data "%USERPROFILE%\duet\data"
@@ -323,6 +329,20 @@ if "%~1"=="" (set /p TO=Folder on the backup drive, for example E:\duet-backup: 
 "%USERPROFILE%\duet\app\Scripts\duetcal" backup --data "%USERPROFILE%\duet\data" --to "%TO%"
 pause
 """
+UPLOAD_BAT = r"""@echo off
+title Duet uploader - leave this window open
+"%USERPROFILE%\duet\app\Scripts\duetcal" uploader --data "%USERPROFILE%\duet\data"
+if errorlevel 1 pause
+"""
+RESUME_UPLOAD_BAT = r"""@echo off
+title Duet uploader - leave this window open
+"%USERPROFILE%\duet\app\Scripts\duetcal" uploader --data "%USERPROFILE%\duet\data" --only-unfinished
+"""
+UPLOAD_SH = """#!/bin/sh
+# Opens the uploader. Add --only-unfinished to start it only when an upload was cut off.
+D="$(cd "$(dirname "$0")" && pwd)"
+exec "$D/app/bin/duetcal" uploader --data "$D/data" "$@"
+"""
 BACKUP_SH = """#!/bin/sh
 # Usage: ./backup.sh /media/drive/duet-backup
 D="$(cd "$(dirname "$0")" && pwd)"
@@ -339,9 +359,15 @@ mkdir -p "$D/data/models"
 [ -f palm_detection.onnx ] && cp palm_detection.onnx "$D/data/models/"
 cp start.sh "$D/start.sh"; chmod +x "$D/start.sh"
 cp backup.sh "$D/backup.sh"; chmod +x "$D/backup.sh"
+cp upload.sh "$D/upload.sh"; chmod +x "$D/upload.sh"
+if [ "$(uname)" = Darwin ]; then
+  printf '#!/bin/sh\\nexec "%s/upload.sh"\\n' "$D" > "$HOME/Desktop/Upload footage.command"
+  chmod +x "$HOME/Desktop/Upload footage.command"
+fi
 if [ "$(uname)" = Linux ]; then
   mkdir -p "$HOME/.config/autostart"
   printf '[Desktop Entry]\\nType=Application\\nName=Duet dashboard\\nExec=%s/start.sh\\n' "$D" > "$HOME/.config/autostart/duet.desktop"
+  printf '[Desktop Entry]\\nType=Application\\nName=Duet uploader\\nExec=%s/upload.sh --only-unfinished\\n' "$D" > "$HOME/.config/autostart/duet-upload.desktop"
   echo "The dashboard starts by itself after login."
 fi
 "$D/app/bin/duetcal" doctor --data "$D/data" || true
@@ -388,10 +414,11 @@ def site_kit(out: Path, platform: str, python: str = "3.12", log=print) -> Path:
     (out / "palm_detection.onnx").write_bytes(model)
     fill = lambda t: t.format(py=python)
     if platform == "windows":
-        for name, text in (("install.bat", fill(INSTALL_BAT)), ("start.bat", START_BAT), ("backup.bat", BACKUP_BAT)):
+        for name, text in (("install.bat", fill(INSTALL_BAT)), ("start.bat", START_BAT), ("backup.bat", BACKUP_BAT),
+                           ("upload.bat", UPLOAD_BAT), ("resume-upload.bat", RESUME_UPLOAD_BAT)):
             (out / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
     else:
-        for name, text in (("install.sh", fill(INSTALL_SH)), ("start.sh", START_SH), ("backup.sh", BACKUP_SH)):
+        for name, text in (("install.sh", fill(INSTALL_SH)), ("start.sh", START_SH), ("backup.sh", BACKUP_SH), ("upload.sh", UPLOAD_SH)):
             (out / name).write_text(text)
             (out / name).chmod(0o755)
     from .board import BoardSpec, write_printable

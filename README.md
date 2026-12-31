@@ -2,7 +2,7 @@
 
 Calibration, sync and quality checks for Duet stereo headsets. It runs on one computer at the dock, needs no internet at the site, and tells workers and supervisors whether each headset and each recording is good.
 
-> **Status:** 182 automated tests, all on made-up clips. It has not been tried yet on a real headset, real factory footage or a Windows computer. See [what is left](docs/reference.md#not-done-yet-needs-real-hardware).
+> **Status:** 218 automated tests, all on made-up clips. It has not been tried yet on a real headset, real factory footage or a Windows computer. See [what is left](docs/reference.md#not-done-yet-needs-real-hardware).
 
 ## What it does
 
@@ -13,6 +13,7 @@ Calibration, sync and quality checks for Duet stereo headsets. It runs on one co
 | **Sync two headsets** worn by a pair | Both workers look at a code on a phone for 10 seconds | Start and end of every shift, and before and after any restart or battery swap |
 | **Locate the two workers** relative to each other | They look at the AprilTag (a printed square code) on each other's headsets for 5 seconds | Start and end of every shift |
 | **Check work footage** | Finds dark, covered, still or missing parts, then counts the hours that are usable, calibrated and synced | Every recorded part |
+| **Send footage to Duet** | Uploads to S3, or copies to a drive where the internet is slow | End of every shift |
 | **Back up** clips and reports | Copies to another disk and reads every copy back | End of every shift |
 
 ## Quick start
@@ -46,6 +47,7 @@ Start with [the site setup and daily routine](docs/site-setup.md). It is one pag
 |---|---|
 | Make a USB installer that needs no internet | `duetcal site-kit --out kit --platform windows --python 3.12` |
 | Check that a computer is ready | `duetcal doctor --data <folder>` |
+| Open the upload app ([how it works and how to set it up](docs/uploader.md)) | `duetcal uploader`, or `duetcal uploader --demo` to try it with made-up headsets |
 | Back up clips and reports | `duetcal backup --data <folder> --to E:\duet-backup` |
 
 **Two things to get right**
@@ -75,14 +77,15 @@ Every check also runs on its own, writes a JSON report, and exits with 0 on pass
 | Print and set up | `board`, `sync-page`, `tags` |
 | Check headsets | `calibrate`, `check`, `sync`, `drift`, `pose`, `lr-sync` |
 | Check recordings | `footage` |
+| Send footage | `uploader`, `uploader-setup` |
 | Run a site | `serve`, `doctor`, `backup`, `site-kit` |
 | Made-up test data | `demo`, `demo-fleet` |
 
 ## Working on the code
 
 ```bash
-pip install -e . pytest
-python -m pytest -q       # 182 tests, about 5 minutes
+pip install -e . pytest "moto[server,s3]"
+python -m pytest -q       # 218 tests, about 5 minutes
 ```
 
 | File in `duet_calib/` | What it holds |
@@ -94,6 +97,7 @@ python -m pytest -q       # 182 tests, about 5 minutes
 | `fleet.py`, `jobs.py` | Inbox rules, which hours count, and the job queue |
 | `server.py`, `web/` | The dashboard and worker screen |
 | `site.py` | Disk warnings, `doctor`, backup and the installer |
+| `uploader.py`, `courier.py`, `recordings.py`, `cloud.py`, `web/upload.html` | The upload app: its page, its job, what there is to send, and S3 |
 | `synth.py`, `demo_fleet.py` | Made-up clips for tests and demos |
 
 [docs/reference.md](docs/reference.md) has the details: what each worker screen means, how hours are certified, how the sync and pose checks work, the test results, and what is still to do.

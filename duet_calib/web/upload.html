@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duet uploader</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 270 270'%3E%3Cpath d='M100 0A100 100 0 0 1 200 100H100V200A100 100 0 0 1 100 0Z' fill='%230F172A'/%3E%3Crect x='125' y='125' width='145' height='145' fill='%230F172A'/%3E%3C/svg%3E">
+<style>
+@font-face { font-family: Figtree; src: url(/figtree.woff2) format("woff2"); font-weight: 300 900; }
+:root { --ink: #0F172A; --soft: #475569; --rule: #CBD5E1; --track: #E2E8F0; --paper: #FAFCFC; --go: #2563EB; --a: #8A4848; --b: #545493; --warn: #B45309; --good: #15803D; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--paper); color: var(--ink); font-family: Figtree, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+header { display: flex; align-items: center; gap: 12px; padding: 32px 48px 0; font-size: 22px; font-weight: 800; letter-spacing: -.03em; }
+main { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 48px 88px; width: 100%; max-width: 1280px; margin: 0 auto; padding: 40px 48px 72px; }
+#say { flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 24px; }
+#rows { flex: 1 1 440px; min-width: 0; max-height: calc(100vh - 160px); overflow-y: auto; }
+h1 { margin: 0; font-size: 56px; line-height: 1.04; font-weight: 700; letter-spacing: -.035em; text-wrap: balance; overflow-wrap: anywhere; }
+h1 small { display: block; margin-bottom: 8px; font-size: 24px; line-height: 1.2; font-weight: 600; letter-spacing: 0; color: var(--soft); }
+h1.big { font-size: 144px; line-height: .9; letter-spacing: -.055em; }
+p { margin: 0; font-size: 21px; line-height: 1.45; color: var(--soft); text-wrap: pretty; }
+p.note { color: var(--warn); font-weight: 600; }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+button { min-height: 52px; padding: 0 28px; border: 1.5px solid var(--ink); border-radius: 999px; background: transparent; color: var(--ink); font: inherit; font-size: 18px; font-weight: 600; cursor: pointer; }
+button:hover { background: var(--track); }
+button.go { min-height: 68px; padding: 0 44px; border-color: var(--go); background: var(--go); color: #fff; font-size: 22px; font-weight: 700; }
+button.go:hover { background: #1D4ED8; }
+button.plain { border-color: transparent; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 3px solid var(--go); outline-offset: 3px; }
+.row { display: flex; flex-direction: column; gap: 14px; padding: 26px 0; border-top: 1px solid var(--rule); }
+.top { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.015em; }
+.top span { font-size: 17px; font-weight: 600; color: var(--soft); }
+.top .good { color: var(--good); } .top .warn { color: var(--warn); }
+.lane { display: grid; grid-template-columns: 92px minmax(0, 1fr); align-items: center; gap: 16px; font-size: 16px; font-weight: 600; color: var(--c); overflow-wrap: anywhere; }
+.track { height: 14px; border-radius: 999px; background: var(--track); overflow: hidden; }
+.track i { display: block; height: 100%; border-radius: 999px; background: var(--c); }
+.lane.gone { --c: var(--warn); } .lane.gone .track { background: none; border: 2px dashed var(--warn); }
+@media (max-width: 700px) { header { padding: 24px 24px 0; } main { padding: 32px 24px 48px; } h1 { font-size: 42px; } h1.big { font-size: 104px; } }
+</style>
+</head>
+<body>
+<header><svg viewBox="0 0 270 270" width="28" height="28" aria-hidden="true"><path d="M100 0A100 100 0 0 1 200 100H100V200A100 100 0 0 1 100 0Z" fill="#0F172A"/><rect x="125" y="125" width="145" height="145" fill="#0F172A"/></svg>Duet</header>
+<main><section id="say" aria-live="polite"></section><section id="rows" aria-label="Headsets"></section></main>
+<script>
+"use strict";
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pairs = (n) => n === 1 ? "1 pair" : `${n} pairs`;
+const verb = (n) => n === 1 ? "is" : "are";
+const gb = (b) => b >= 1e9 ? `${Math.ceil(b / 1e9)} GB` : `${Math.max(1, Math.ceil(b / 1e6))} MB`;
+
+function long(s) {                       // "about 8 hours"
+  if (s < 90) return "about a minute";
+  if (s < 55 * 60) return `about ${Math.round(s / 60)} minutes`;
+  if (s < 90 * 60) return "about 1 hour";
+  if (s < 36 * 3600) return `about ${Math.round(s / 3600)} hours`;
+  return `about ${Math.round(s / 86400)} days`;
+}
+function by(s) {                         // "2:20 AM", rounded up to 5 minutes
+  const t = new Date(Math.ceil((Date.now() + s * 1000) / 3e5) * 3e5);
+  const at = t.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return s < 20 * 3600 ? at : `${at} on ${t.toLocaleDateString([], { weekday: "long" })}`;
+}
+const cap = (s) => s[0].toUpperCase() + s.slice(1);
+function recorded(r) {
+  if (r.status === "arriving") return "Still copying from the headset";
+  if (r.seconds < 60) return gb(r.bytes);
+  const m = Math.round(r.seconds / 60), h = Math.floor(m / 60);
+  return `${h ? h + " h " : ""}${m % 60} min recorded`;
+}
+
+const ART = {
+  plug: (() => { const band = (x, c) => `<g transform="translate(${x} 0)"><path d="M14 74C14 22 146 22 146 74" fill="none" stroke="${c}" stroke-width="10" stroke-linecap="round"/><rect x="22" y="62" width="116" height="52" rx="16" fill="${c}"/><circle cx="54" cy="88" r="14" fill="#FAFCFC"/><circle cx="106" cy="88" r="14" fill="#FAFCFC"/><circle cx="54" cy="88" r="6" fill="#0F172A"/><circle cx="106" cy="88" r="6" fill="#0F172A"/><path d="M80 114V150" stroke="#94A3B8" stroke-width="5"/></g>`;
+    return `<svg viewBox="0 0 400 210" width="100%" role="img" aria-label="Two headsets plugged into one laptop">${band(20, "#8A4848")}${band(220, "#545493")}<path d="M100 150V166Q100 182 116 182H284Q300 182 300 166V150" fill="none" stroke="#94A3B8" stroke-width="5"/><rect x="164" y="170" width="72" height="24" rx="8" fill="#0F172A"/></svg>`; })(),
+  check: '<svg width="72" height="72" viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="36" fill="#15803D"/><path d="M21 37L32 48L52 26" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  offline: '<svg width="64" height="64" viewBox="0 0 64 64" fill="none" stroke="#B45309" stroke-width="5" stroke-linecap="round" aria-hidden="true"><path d="M5 25C20 11 44 11 59 25"/><path d="M17 38C26 30 38 30 47 38"/><path d="M32 51V51.1" stroke-width="9"/><path d="M10 6L54 58" stroke="#FAFCFC" stroke-width="15"/><path d="M10 6L54 58"/></svg>',
+};
+const PROBLEMS = {
+  setup: ["This laptop is not set up yet", "Ask Duet to finish the set-up.<br>You can copy the recordings to a drive now."],
+  access: ["Duet needs to fix something", "The upload was refused. Tell Duet.<br>Nothing is lost, and you can copy to a drive now."],
+  clock: ["The laptop’s clock is wrong", "Set the right date and time on this laptop.<br>The upload then carries on by itself."],
+  full: ["The drive is full", "Plug in a bigger drive."],
+  fat32: ["This drive can’t hold big files", "Use another drive, or ask Duet how to format this one as exFAT."],
+  drive: ["This drive is not working", "Try another drive.<br>The recordings are still on the headsets."],
+  bug: ["Something went wrong", "Tell Duet. Nothing is lost.<br>This laptop keeps trying by itself."],
+};
+
+const btn = (what, label, cls = "") => `<button type="button" data-do="${what}" class="${cls}">${label}</button>`;
+const buttons = (...b) => `<div class="buttons">${b.join("")}</div>`;
+const KEEP = "Keep the laptop open and plugged in.";
+
+// What to say on each screen: [heading, text, buttons, picture]. Text that changes while a screen is up goes in "live".
+function say(v) {
+  const n = v.ready, why = v.why || {};
+  switch (v.screen) {
+    case "looking": return { h: "One moment", p: "Looking for recordings." };
+    case "empty": return { h: "Plug in the headsets", p: "Plug in both headsets from each pair. Their recordings show up here.", b: buttons(btn("folder", "Choose a folder instead")) };
+    case "checking": return { h: `${pairs(n)} ${verb(n)} ready`, p: "Checking the internet speed." };
+    case "found": return { h: `${pairs(n)} ${verb(n)} ready`, live: `Uploading takes ${long(v.seconds)}.<br>It should finish by ${by(v.seconds)}.`, b: buttons(btn("upload", "Upload", "go")) };
+    case "slow": return { h: "The internet is slow here", p: `Uploading ${pairs(n)} would take ${long(v.seconds)}.<br>Copy ${n === 1 ? "it" : "them"} to a drive and send it to Duet.`, b: buttons(btn("copy", "Copy to a drive", "go"), btn("upload", "Upload anyway")) };
+    case "nointernet": return { art: ART.offline, h: "No internet", p: "Connect this laptop to the internet to upload.<br>Or copy the recordings to a drive and send it to Duet.", b: buttons(btn("copy", "Copy to a drive"), btn("retry", "Try again", "plain")) };
+    case "setup": return { h: PROBLEMS.setup[0], p: PROBLEMS.setup[1], b: buttons(btn("copy", "Copy to a drive", "go")) };
+    case "missing": {
+      const direct = ["found", "checking"].includes(v.then), here = esc(v.here), gone = esc(v.missing);
+      const first = !n ? "" : btn("without_missing", direct ? `Upload the other ${n === 1 ? "pair" : pairs(n)}` : `Go on with the other ${n === 1 ? "pair" : pairs(n)}`, "go");
+      const alone = btn("with_alone", n ? "Send everything anyway" : v.waiting > 1 ? "Send them anyway" : `Send ${here} anyway`, n ? "plain" : "");
+      if (v.waiting > 1) return { h: `${v.waiting} headsets have no partner here`, p: "Plug in the headsets they recorded with.", b: buttons(first, alone) };
+      return gone ? { h: `${gone} is missing`, p: `It recorded with ${here}.<br>Plug it in to complete the pair.`, b: buttons(first, alone) }
+                  : { h: `${here} is on its own`, p: "Plug in the headset it recorded with.", b: buttons(first, alone) };
+    }
+    case "drive": return { h: "Plug in a drive", p: `It needs ${gb(v.bytes)} of free space.<br>Copying starts by itself.`, b: buttons(btn("drive", "Choose a drive"), btn("back", "Back", "plain")) };
+    case "sending": {
+      const copy = v.mode === "copy", eta = v.paused ? "Press Resume when you are ready." : v.seconds == null ? "Working out the time left." :
+        copy || v.seconds > 20 * 3600 || v.seconds < 300 ? `${cap(long(v.seconds))} left.` : `It should finish by ${by(v.seconds)}.`;
+      return { key: `${v.mode}${v.paused}${v.slow}`, big: v.paused ? "Paused" : copy ? "Copying to the drive" : "Uploading", percent: v.percent, live: `${eta}<br>${KEEP}`,
+        b: buttons(btn("pause", v.paused ? "Resume" : "Pause"), v.slow ? btn("copy", "Copy to a drive instead", "plain") : "") };
+    }
+    case "offline": return { art: ART.offline, h: "Waiting for internet", live: `Nothing is lost. The upload stopped at ${v.percent}% and will carry on by itself.<br>${KEEP}`, b: buttons(btn("copy", "Copy to a drive instead")) };
+    case "unplugged": return { h: `Plug ${esc(why.serial)} back in`, p: "It was unplugged before it finished.<br>It carries on by itself.", b: buttons(btn("skip_unplugged", "Finish without it", "plain")) };
+    case "drivegone": return { h: "Plug the drive back in", p: "It was unplugged before the copy finished.<br>It carries on by itself.", b: buttons(btn("copy", "Use another drive", "plain")) };
+    case "problem": {
+      const [h, p] = PROBLEMS[why.code] || PROBLEMS.bug, again = ["full", "fat32", "drive"].includes(why.code);
+      return { key: why.code, h, p, b: buttons(btn("copy", again ? "Use another drive" : "Copy to a drive", "go"), btn("retry", "Try again")) };
+    }
+    case "done": {
+      const copy = v.mode === "copy", skipped = v.skipped || [], held = v.rows.filter((r) => r.missing != null).flatMap((r) => r.serials);
+      const all = !skipped.length && !held.length && n > 1 ? "All " : "", keep = [...skipped, ...held].map(esc).join(" and ");
+      const safe = copy ? "Every file was checked. Unplug the drive and send it to Duet." : "Every recording arrived safely. You can unplug the headsets.";
+      return { art: ART.check, h: `${all}${pairs(n)} ${verb(n)} ${copy ? "on the drive" : "uploaded"}`,
+        p: keep ? `${copy ? "Unplug the drive and send it to Duet. " : ""}Keep ${keep}. ${skipped.length + held.length === 1 ? "Its recordings are" : "Their recordings are"} not ${copy ? "on the drive" : "uploaded"} yet.` : safe,
+        b: buttons(btn("done", "Done", "go")) };
+    }
+  }
+  return { h: "One moment", p: "" };
+}
+
+const $ = (id) => document.getElementById(id);
+let shown = "", rowsShown = "", busy = false, failed = 0;
+
+function draw(v) {
+  const s = say(v), body = `<p data-live>${s.live || ""}</p>`;
+  const html = `${s.art || ""}${s.big ? `<h1 class="big"><small>${s.big}</small><span data-pct></span></h1>` : `<h1>${s.h}</h1>`}${s.live ? body : s.p ? `<p>${s.p}</p>` : ""}${v.notice ? `<p class="note">${esc(v.notice)}</p>` : ""}${s.b || ""}`;
+  const key = `${v.screen}|${s.key || ""}|${s.big || s.h}|${s.p || ""}|${v.notice}|${s.b || ""}`;
+  // The section is only rebuilt when the message changes, so a button keeps its focus and a screen reader is not read every percent.
+  if (key !== shown) { $("say").innerHTML = html; shown = key; }
+  const live = $("say").querySelector("[data-live]"), pct = $("say").querySelector("[data-pct]");
+  if (live && live.dataset.now !== s.live) { live.innerHTML = s.live; live.dataset.now = s.live; }
+  if (pct) { pct.textContent = `${v.percent}%`; pct.setAttribute("aria-live", "off"); }
+
+  const moving = v.screen === "sending" && !v.paused, sent = v.mode === "copy" ? "Copied" : "Uploaded";
+  const rows = !(v.rows || []).length ? (["empty", "looking"].includes(v.screen) ? ART.plug : "") : v.rows.map((r, i) => {
+    const st = r.missing != null ? [r.missing ? `Needs ${esc(r.missing)}` : "Needs its partner", "warn"] : r.status === "sent" ? [sent, "good"] :
+      r.status === "now" ? [moving ? (v.mode === "copy" ? "Copying" : "Uploading") : "Paused", ""] : r.status === "next" ? ["Next", ""] : [recorded(r), ""];
+    const lane = (s, f, c) => `<div class="lane" style="--c: var(--${c})"><span>${esc(s)}</span><div class="track"><i style="width: ${(100 * f).toFixed(1)}%"></i></div></div>`;
+    return `<div class="row"><div class="top"><h2>${r.serials.length > 1 || r.missing != null ? `Pair ${i + 1}` : esc(r.serials[0])}</h2><span class="${st[1]}">${st[0]}</span></div>` +
+      r.serials.map((s, k) => lane(s, r.fill[k], k ? "b" : "a")).join("") +
+      (r.missing != null ? `<div class="lane gone"><span>${esc(r.missing) || "Partner"}</span><div class="track"></div></div>` : "") + "</div>";
+  }).join("");
+  if (rows !== rowsShown) { $("rows").innerHTML = rows; rowsShown = rows; }
+}
+
+function lost() {
+  $("say").innerHTML = "<h1>The uploader stopped</h1><p>Open it again from the desktop.<br>It carries on where it stopped.</p>";
+  $("rows").innerHTML = ""; shown = rowsShown = "lost";
+}
+async function look() {
+  if (!busy) {
+    try {
+      const r = await fetch("/api/view", { cache: "no-store" });
+      const v = await r.json();
+      if (!r.ok) throw new Error(v.error);
+      failed = 0;
+      if (!busy) draw(v);
+    } catch (e) { if (++failed >= 4) lost(); }
+  }
+  setTimeout(look, 1000);
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-do]");
+  if (!b || busy) return;
+  busy = true;
+  document.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+  try {
+    const r = await fetch(`/api/do/${b.dataset.do}`, { method: "POST", headers: { "X-Duet": "1" } });
+    const v = await r.json();
+    shown = "";
+    if (r.ok) draw(v); else { const w = await (await fetch("/api/view")).json(); w.notice = v.error; draw(w); }
+  } catch (err) { failed++; }
+  document.querySelectorAll("button").forEach((x) => { x.disabled = false; });
+  busy = false;
+});
+look();
+</script>
+</body>
+</html>

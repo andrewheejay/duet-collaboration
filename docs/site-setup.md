@@ -28,6 +28,7 @@ One page for whoever runs the site. The program runs on one computer at the dock
 | Before and after any restart or battery swap | Both workers | Look at the phone together 10 s. Hours without a sync on both sides do not count |
 | End | Both workers | The same three checks, then dock |
 | End | Supervisor | Open **Footage**. Read every red line. Compare "Recorded" with "Synced" |
+| End | Supervisor | Double-click **Upload footage** on the desktop and press **Upload**. Leave the laptop open and plugged in |
 | End | Supervisor | Run the backup (below). Wipe a card only when every part on it shows **Backed up: Yes** |
 
 Backup, to a drive that is not the one the clips are on: run `backup.bat E:\duet-backup` in the `duet` folder.
