@@ -6,8 +6,9 @@ Sends headset recordings to Duet from the site's laptop. The person plugs in the
 
 ## Try it
 
+Install it as in the [quick start](../README.md#quick-start), then:
+
 ```bash
-pip install -e .
 duetcal uploader --demo            # also: --demo slow, --demo missing, --demo offline
 ```
 

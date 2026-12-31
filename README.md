@@ -18,10 +18,17 @@ Calibration, sync and quality checks for Duet stereo headsets. It runs on one co
 
 ## Quick start
 
-Needs Python 3.10 or newer.
+Needs Python 3.10 or newer. The `python3` that comes with a Mac is often older. [uv](https://docs.astral.sh/uv/) fetches the right one:
 
 ```bash
-pip install -e .
+uv venv --python 3.12
+source .venv/bin/activate        # on Windows: .venv\Scripts\activate
+uv pip install -e .
+```
+
+With a new enough Python of your own, `pip install -e .` in a virtual environment does the same. Then:
+
+```bash
 duetcal demo-fleet --inbox duet_data/inbox     # optional: two days of made-up uploads, about 1 minute
 duetcal serve --data duet_data                 # then open http://127.0.0.1:8765
 ```
