@@ -41,6 +41,10 @@ class SourceGone(Exception):
     """The file cannot be read any more: the headset or card was unplugged."""
 
 
+class Unreadable(Exception):
+    """The card is in, but this file cannot be read from it: the card is failing."""
+
+
 class Changed(Exception):
     """The file is not the one that was looked at. Look again."""
 
@@ -199,12 +203,19 @@ def _aside(key: str, fp: str) -> str:
 
 
 def _read(item, at: int, n: int) -> bytes:
-    try:
-        with open(item.path, "rb") as fh:
-            fh.seek(at)
-            data = fh.read(n)
-    except OSError as e:
-        raise SourceGone(item.serial) from e
+    for last in (False, True):
+        try:
+            with open(item.path, "rb") as fh:
+                fh.seek(at)
+                data = fh.read(n)
+            break
+        except OSError as e:
+            if not last:
+                time.sleep(1.0)         # one that is being pulled out is gone by then, and a loose one gets a second try
+            elif os.path.exists(item.path):
+                raise Unreadable(str(e)) from e
+            if not os.path.exists(item.path):
+                raise SourceGone(item.serial) from e
     if len(data) != n:
         raise Changed(item.name)
     return data

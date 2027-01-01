@@ -35,6 +35,7 @@ h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.015em; }
 .lane { display: grid; grid-template-columns: 92px minmax(0, 1fr); align-items: center; gap: 16px; font-size: 16px; font-weight: 600; color: var(--c); overflow-wrap: anywhere; }
 .track { height: 14px; border-radius: 999px; background: var(--track); overflow: hidden; }
 .track i { display: block; height: 100%; border-radius: 999px; background: var(--c); }
+.lane.one { grid-template-columns: minmax(0, 1fr); }
 .lane.gone { --c: var(--warn); } .lane.gone .track { background: none; border: 2px dashed var(--warn); }
 @media (max-width: 700px) { header { padding: 24px 24px 0; } main { padding: 32px 24px 48px; } h1 { font-size: 42px; } h1.big { font-size: 104px; } }
 </style>
@@ -44,8 +45,11 @@ h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -.015em; }
 <main><section id="say" aria-live="polite"></section><section id="rows" aria-label="Headsets"></section></main>
 <script>
 "use strict";
+const UNKNOWN = "unknown";               // what cards.py calls a headset that did not write its name
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const pairs = (n) => n === 1 ? "1 pair" : `${n} pairs`;
+const units = (v, n = v.ready) => v.solo ? (n === 1 ? "1 headset" : `${n} headsets`) : pairs(n);
+const name = (s) => s === UNKNOWN ? "the unknown headset" : esc(s);
 const verb = (n) => n === 1 ? "is" : "are";
 const gb = (b) => b >= 1e9 ? `${Math.ceil(b / 1e9)} GB` : `${Math.max(1, Math.ceil(b / 1e6))} MB`;
 
@@ -63,15 +67,15 @@ function by(s) {                         // "2:20 AM", rounded up to 5 minutes
 }
 const cap = (s) => s[0].toUpperCase() + s.slice(1);
 function recorded(r) {
-  if (r.status === "arriving") return "Still copying from the headset";
+  if (r.status === "arriving") return "Still copying";
   if (r.seconds < 60) return gb(r.bytes);
   const m = Math.round(r.seconds / 60), h = Math.floor(m / 60);
   return `${h ? h + " h " : ""}${m % 60} min recorded`;
 }
 
 const ART = {
-  plug: (() => { const band = (x, c) => `<g transform="translate(${x} 0)"><path d="M14 74C14 22 146 22 146 74" fill="none" stroke="${c}" stroke-width="10" stroke-linecap="round"/><rect x="22" y="62" width="116" height="52" rx="16" fill="${c}"/><circle cx="54" cy="88" r="14" fill="#FAFCFC"/><circle cx="106" cy="88" r="14" fill="#FAFCFC"/><circle cx="54" cy="88" r="6" fill="#0F172A"/><circle cx="106" cy="88" r="6" fill="#0F172A"/><path d="M80 114V150" stroke="#94A3B8" stroke-width="5"/></g>`;
-    return `<svg viewBox="0 0 400 210" width="100%" role="img" aria-label="Two headsets plugged into one laptop">${band(20, "#8A4848")}${band(220, "#545493")}<path d="M100 150V166Q100 182 116 182H284Q300 182 300 166V150" fill="none" stroke="#94A3B8" stroke-width="5"/><rect x="164" y="170" width="72" height="24" rx="8" fill="#0F172A"/></svg>`; })(),
+  cards: (() => { const card = (x, c) => `<g transform="translate(${x} 0)"><path d="M12 20H74L100 46V150H12Z" fill="${c}" stroke="${c}" stroke-width="12" stroke-linejoin="round"/>${[22, 38, 54].map((k) => `<path d="M${k} 30V50" stroke="#FAFCFC" stroke-width="7" stroke-linecap="round"/>`).join("")}</g>`;
+    return `<svg viewBox="0 0 400 210" width="100%" role="img" aria-label="Two memory cards going into a card reader">${card(64, "#8A4848")}${card(224, "#545493")}<rect x="36" y="118" width="328" height="76" rx="18" fill="#0F172A"/><path d="M70 140H176M230 140H336" stroke="#475569" stroke-width="7" stroke-linecap="round"/></svg>`; })(),
   check: '<svg width="72" height="72" viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="36" fill="#15803D"/><path d="M21 37L32 48L52 26" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   offline: '<svg width="64" height="64" viewBox="0 0 64 64" fill="none" stroke="#B45309" stroke-width="5" stroke-linecap="round" aria-hidden="true"><path d="M5 25C20 11 44 11 59 25"/><path d="M17 38C26 30 38 30 47 38"/><path d="M32 51V51.1" stroke-width="9"/><path d="M10 6L54 58" stroke="#FAFCFC" stroke-width="15"/><path d="M10 6L54 58"/></svg>',
 };
@@ -81,7 +85,7 @@ const PROBLEMS = {
   clock: ["The laptop’s clock is wrong", "Set the right date and time on this laptop.<br>The upload then carries on by itself."],
   full: ["The drive is full", "Plug in a bigger drive."],
   fat32: ["This drive can’t hold big files", "Use another drive, or ask Duet how to format this one as exFAT."],
-  drive: ["This drive is not working", "Try another drive.<br>The recordings are still on the headsets."],
+  drive: ["This drive is not working", "Try another drive.<br>The recordings are still on the cards."],
   bug: ["Something went wrong", "Tell Duet. Nothing is lost.<br>This laptop keeps trying by itself."],
 };
 
@@ -94,19 +98,20 @@ function say(v) {
   const n = v.ready, why = v.why || {};
   switch (v.screen) {
     case "looking": return { h: "One moment", p: "Looking for recordings." };
-    case "empty": return { h: "Plug in the headsets", p: "Plug in both headsets from each pair. Their recordings show up here.", b: buttons(btn("folder", "Choose a folder instead")) };
-    case "checking": return { h: `${pairs(n)} ${verb(n)} ready`, p: "Checking the internet speed." };
-    case "found": return { h: `${pairs(n)} ${verb(n)} ready`, live: `Uploading takes ${long(v.seconds)}.<br>It should finish by ${by(v.seconds)}.`, b: buttons(btn("upload", "Upload", "go")) };
-    case "slow": return { h: "The internet is slow here", p: `Uploading ${pairs(n)} would take ${long(v.seconds)}.<br>Copy ${n === 1 ? "it" : "them"} to a drive and send it to Duet.`, b: buttons(btn("copy", "Copy to a drive", "go"), btn("upload", "Upload anyway")) };
+    case "empty": return { h: "Put in the memory cards", p: "Take the card out of each headset and put it in the card reader. The recordings show up here.", b: buttons(btn("folder", "Choose a folder instead")) };
+    case "checking": return { h: `${units(v)} ${verb(n)} ready`, p: "Checking the internet speed." };
+    case "found": return { h: `${units(v)} ${verb(n)} ready`, live: `Uploading takes ${long(v.seconds)}.<br>It should finish by ${by(v.seconds)}.`, b: buttons(btn("upload", "Upload", "go")) };
+    case "slow": return { h: "The internet is slow here", p: `Uploading ${units(v)} would take ${long(v.seconds)}.<br>Copy ${n === 1 ? "it" : "them"} to a drive and send it to Duet.`, b: buttons(btn("copy", "Copy to a drive", "go"), btn("upload", "Upload anyway")) };
     case "nointernet": return { art: ART.offline, h: "No internet", p: "Connect this laptop to the internet to upload.<br>Or copy the recordings to a drive and send it to Duet.", b: buttons(btn("copy", "Copy to a drive"), btn("retry", "Try again", "plain")) };
     case "setup": return { h: PROBLEMS.setup[0], p: PROBLEMS.setup[1], b: buttons(btn("copy", "Copy to a drive", "go")) };
     case "missing": {
       const direct = ["found", "checking"].includes(v.then), here = esc(v.here), gone = esc(v.missing);
-      const first = !n ? "" : btn("without_missing", direct ? `Upload the other ${n === 1 ? "pair" : pairs(n)}` : `Go on with the other ${n === 1 ? "pair" : pairs(n)}`, "go");
+      const rest = n > 1 ? units(v) : v.solo ? "headset" : "pair";
+      const first = !n ? "" : btn("without_missing", direct ? `Upload the other ${rest}` : `Go on with the other ${rest}`, "go");
       const alone = btn("with_alone", n ? "Send everything anyway" : v.waiting > 1 ? "Send them anyway" : `Send ${here} anyway`, n ? "plain" : "");
-      if (v.waiting > 1) return { h: `${v.waiting} headsets have no partner here`, p: "Plug in the headsets they recorded with.", b: buttons(first, alone) };
-      return gone ? { h: `${gone} is missing`, p: `It recorded with ${here}.<br>Plug it in to complete the pair.`, b: buttons(first, alone) }
-                  : { h: `${here} is on its own`, p: "Plug in the headset it recorded with.", b: buttons(first, alone) };
+      if (v.waiting > 1) return { h: `${v.waiting} headsets have no partner here`, p: "Put in the cards from the headsets they recorded with.", b: buttons(first, alone) };
+      return gone ? { h: `${gone} is missing`, p: `It works with ${here}.<br>Put in its card to complete the pair.`, b: buttons(first, alone) }
+                  : { h: `${here} is on its own`, p: "Put in the card from the headset it recorded with.", b: buttons(first, alone) };
     }
     case "drive": return { h: "Plug in a drive", p: `It needs ${gb(v.bytes)} of free space.<br>Copying starts by itself.`, b: buttons(btn("drive", "Choose a drive"), btn("back", "Back", "plain")) };
     case "sending": {
@@ -116,7 +121,7 @@ function say(v) {
         b: buttons(btn("pause", v.paused ? "Resume" : "Pause"), v.slow ? btn("copy", "Copy to a drive instead", "plain") : "") };
     }
     case "offline": return { art: ART.offline, h: "Waiting for internet", live: `Nothing is lost. The upload stopped at ${v.percent}% and will carry on by itself.<br>${KEEP}`, b: buttons(btn("copy", "Copy to a drive instead")) };
-    case "unplugged": return { h: `Plug ${esc(why.serial)} back in`, p: "It was unplugged before it finished.<br>It carries on by itself.", b: buttons(btn("skip_unplugged", "Finish without it", "plain")) };
+    case "unplugged": return { h: `Put the card from ${name(why.serial)} back in`, p: "It was taken out before it finished.<br>It carries on by itself.", b: buttons(btn("skip_unplugged", "Finish without it", "plain")) };
     case "drivegone": return { h: "Plug the drive back in", p: "It was unplugged before the copy finished.<br>It carries on by itself.", b: buttons(btn("copy", "Use another drive", "plain")) };
     case "problem": {
       const [h, p] = PROBLEMS[why.code] || PROBLEMS.bug, again = ["full", "fat32", "drive"].includes(why.code);
@@ -124,10 +129,13 @@ function say(v) {
     }
     case "done": {
       const copy = v.mode === "copy", skipped = v.skipped || [], held = v.rows.filter((r) => r.missing != null).flatMap((r) => r.serials);
-      const all = !skipped.length && !held.length && n > 1 ? "All " : "", keep = [...skipped, ...held].map(esc).join(" and ");
-      const safe = copy ? "Every file was checked. Unplug the drive and send it to Duet." : "Every recording arrived safely. You can unplug the headsets.";
-      return { art: ART.check, h: `${all}${pairs(n)} ${verb(n)} ${copy ? "on the drive" : "uploaded"}`,
-        p: keep ? `${copy ? "Unplug the drive and send it to Duet. " : ""}Keep ${keep}. ${skipped.length + held.length === 1 ? "Its recordings are" : "Their recordings are"} not ${copy ? "on the drive" : "uploaded"} yet.` : safe,
+      const all = !skipped.length && !held.length && n > 1 ? "All " : "", list = (a) => a.map(name).join(", ").replace(/, ([^,]*)$/, " and $1");
+      const safe = copy ? "Every file was checked. Unplug the drive and send it to Duet." : "Every recording arrived safely. You can take the cards out.";
+      const keep = [...skipped, ...held], bad = (v.damaged || []).filter((x) => !keep.includes(x)), cards = (a) => a.length === 1 ? "card" : "cards";
+      const notes = [keep.length ? `Keep the ${cards(keep)} from ${list(keep)}. Not everything on ${keep.length === 1 ? "it" : "them"} is ${copy ? "on the drive" : "uploaded"} yet.` : "",
+        bad.length ? `Keep the ${cards(bad)} from ${list(bad)} and tell Duet. Some files on ${bad.length === 1 ? "it" : "them"} are damaged.` : ""].filter(Boolean);
+      return { art: ART.check, h: `${all}${units(v)} ${verb(n)} ${copy ? "on the drive" : "uploaded"}`,
+        p: notes.length ? [...(copy ? ["Unplug the drive and send it to Duet."] : []), ...notes].join("<br>") : safe,
         b: buttons(btn("done", "Done", "go")) };
     }
   }
@@ -148,11 +156,12 @@ function draw(v) {
   if (pct) { pct.textContent = `${v.percent}%`; pct.setAttribute("aria-live", "off"); }
 
   const moving = v.screen === "sending" && !v.paused, sent = v.mode === "copy" ? "Copied" : "Uploaded";
-  const rows = !(v.rows || []).length ? (["empty", "looking"].includes(v.screen) ? ART.plug : "") : v.rows.map((r, i) => {
+  const rows = !(v.rows || []).length ? (["empty", "looking"].includes(v.screen) ? ART.cards : "") : v.rows.map((r, i) => {
     const st = r.missing != null ? [r.missing ? `Needs ${esc(r.missing)}` : "Needs its partner", "warn"] : r.status === "sent" ? [sent, "good"] :
       r.status === "now" ? [moving ? (v.mode === "copy" ? "Copying" : "Uploading") : "Paused", ""] : r.status === "next" ? ["Next", ""] : [recorded(r), ""];
-    const lane = (s, f, c) => `<div class="lane" style="--c: var(--${c})"><span>${esc(s)}</span><div class="track"><i style="width: ${(100 * f).toFixed(1)}%"></i></div></div>`;
-    return `<div class="row"><div class="top"><h2>${r.serials.length > 1 || r.missing != null ? `Pair ${i + 1}` : esc(r.serials[0])}</h2><span class="${st[1]}">${st[0]}</span></div>` +
+    const one = r.serials.length === 1 && r.missing == null;
+    const lane = (s, f, c) => `<div class="lane${one ? " one" : ""}" style="--c: var(--${c})">${one ? "" : `<span>${esc(s)}</span>`}<div class="track"><i style="width: ${(100 * f).toFixed(1)}%"></i></div></div>`;
+    return `<div class="row"><div class="top"><h2>${r.serials.length > 1 || r.missing != null ? `Pair ${i + 1}` : (r.serials[0] === UNKNOWN ? "Unknown headset" : esc(r.serials[0]))}</h2><span class="${st[1]}">${st[0]}</span></div>` +
       r.serials.map((s, k) => lane(s, r.fill[k], k ? "b" : "a")).join("") +
       (r.missing != null ? `<div class="lane gone"><span>${esc(r.missing) || "Partner"}</span><div class="track"></div></div>` : "") + "</div>";
   }).join("");

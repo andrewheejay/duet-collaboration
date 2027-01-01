@@ -6,8 +6,10 @@ computer losing power, changes nothing: the job is written down and goes on wher
 Files under ``<data>/uploader``:
 
 - ``sent.json``    every file that arrived, by fingerprint, and how (uploaded, or copied to a drive)
+- ``sent.log``     the same for files since the app started, a line each: a shift is thousands of files
 - ``job.json``     the job that is running, if any
 - ``pairs.json``   headsets that were seen working together, so a missing one can be named
+- ``set-pairs.json``  who works with whom, as set with ``duetcal uploader-pairs``
 - ``parts/``       the finished pieces of files that are partly uploaded
 """
 from __future__ import annotations
@@ -26,9 +28,10 @@ import time
 import uuid
 from pathlib import Path
 
-from .cloud import Blocked, Changed, Offline, SourceGone
+from .cards import check_video, has_card
+from .cloud import Blocked, Changed, Offline, SourceGone, Unreadable
 from .fleet import Store, iso, known_pairs, utcnow, write_json
-from .recordings import DRIVE_FOLDER, Finder, Group, Item, group, pairs_from_clips, volumes
+from .recordings import DRIVE_FOLDER, Finder, Group, Item, group, has_recordings, pairs_from_clips, volumes
 from .site import StillCopying, _copy_checked, _same_disk
 
 log = logging.getLogger(__name__)
@@ -61,13 +64,44 @@ def _load(path: Path, empty):
     return empty
 
 
+class Sent(dict):
+    """Everything that arrived, by fingerprint. A new line on disk for every file; the whole list only when the app starts."""
+    def __init__(self, folder: Path, job: str | None):
+        self.path, self.log = folder / "sent.json", folder / "sent.log"
+        super().__init__(_load(self.path, {}))
+        try:
+            lines = self.log.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError):
+            lines = []
+        for line in lines:
+            with contextlib.suppress(ValueError):           # the last line can be cut off by a power loss
+                self.update(json.loads(line))
+        if lines:
+            for fp, e in self.items():                      # of a finished job only this is needed again
+                if e.get("job") != job:
+                    super().__setitem__(fp, {k: e[k] for k in ("serial", "day", "via") if k in e})
+            self.save()
+
+    def save(self) -> None:
+        write_json(self.path, dict(self))
+        self.log.unlink(missing_ok=True)
+
+    def add(self, fp: str, entry: dict) -> None:
+        with open(self.log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({fp: entry}) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        self[fp] = entry
+
+
 class Job:
-    def __init__(self, mode: str, serials: list[str], drive: str | None = None, id: str | None = None, paused: bool = False):
+    def __init__(self, mode: str, serials: list[str], drive: str | None = None, id: str | None = None, paused: bool = False, solo: bool = False):
         self.mode, self.serials, self.drive = mode, list(serials), drive     # mode: "upload" or "copy"
         self.id = id or uuid.uuid4().hex[:12]
         self.phase = "running"      # running, offline, unplugged, drive_gone, problem, done
         self.why = {}               # what the phase is about: {"serial": ...} or {"code": ..., "detail": ...}
-        self.paused = paused
+        self.paused, self.solo = paused, solo               # solo: count headsets on the screen, not pairs
+        self.bad: dict[str, str] = {}           # fingerprint -> headset, of files the card would not give
         self.cancel, self.nudge = threading.Event(), threading.Event()
         self.owed: dict[str, list] = {}         # fingerprint -> [headset, bytes, name] of what was seen and has not arrived
         self.skipped: list[str] = []            # headsets the person gave up on after they were unplugged
@@ -76,7 +110,7 @@ class Job:
 
     def saved(self) -> dict:
         return {"id": self.id, "mode": self.mode, "serials": self.serials, "drive": self.drive, "paused": self.paused,
-                "owed": self.owed, "skipped": self.skipped, "done": self.phase == "done"}
+                "owed": self.owed, "skipped": self.skipped, "solo": self.solo, "bad": self.bad, "done": self.phase == "done"}
 
 
 class Courier:
@@ -90,8 +124,10 @@ class Courier:
         self.slow_hours, self.scan_every_s, self.retry_s = slow_hours, scan_every_s, retry_s
         self.volumes, self.free, self.same_disk = volumes, free, same_disk
         self.lock = threading.RLock()
-        self.sent = _load(self.dir / "sent.json", {})
+        j = _load(self.dir / "job.json", {})
+        self.sent = Sent(self.dir, j.get("id"))
         self.remembered = _load(self.dir / "pairs.json", [])
+        self.set_pairs = [tuple(p) for p in _load(self.dir / "set-pairs.json", [])]
         self.items: list[Item] = []
         self.pairs: list[tuple[str, str]] = []
         self.scanned = threading.Event()
@@ -106,9 +142,9 @@ class Courier:
         self.job: Job | None = None
         self.stopping = threading.Event()
         self.probe_soon = threading.Event()
-        j = _load(self.dir / "job.json", {})
         if j.get("mode") in ("upload", "copy") and isinstance(j.get("serials"), list):
-            self.job = Job(j["mode"], j["serials"], j.get("drive"), j.get("id"), bool(j.get("paused")))
+            self.job = Job(j["mode"], j["serials"], j.get("drive"), j.get("id"), bool(j.get("paused")), bool(j.get("solo")))
+            self.job.bad = dict(j.get("bad") or {})
             self.job.owed, self.job.skipped = dict(j.get("owed") or {}), list(j.get("skipped") or [])
             self.finder.folders = [str(f) for f in j.get("folders") or []]
             if j.get("done"):
@@ -151,7 +187,7 @@ class Courier:
             log.warning("the dashboard's pairs could not be read: %s", e)
         with self.lock:
             fresh = pairs_from_clips(items, [*known, *map(tuple, self.remembered)])
-            pairs = list(dict.fromkeys([*fresh, *(tuple(sorted(s.upper() for s in p)) for p in known), *map(tuple, self.remembered)]))
+            pairs = list(dict.fromkeys([*fresh, *self.set_pairs, *(tuple(sorted(s.upper() for s in p)) for p in known), *map(tuple, self.remembered)]))
             keep = [list(p) for p in dict.fromkeys([*fresh, *map(tuple, self.remembered)])][:500]
             if keep != self.remembered:
                 self.remembered = keep
@@ -196,7 +232,7 @@ class Courier:
         lost = [fp for fp, e in self.sent.items() if e.get("via") == "copy"]
         for fp in lost:
             del self.sent[fp]
-        write_json(self.dir / "sent.json", self.sent)
+        self.sent.save()
         return len(lost)
 
     # what there is ---------------------------------------------------
@@ -209,6 +245,10 @@ class Courier:
     def groups(self) -> list[Group]:
         return group(self.left(), self.pairs, self._went())
 
+    @staticmethod
+    def _solo(groups: list[Group], serials) -> bool:
+        return any(g.solo and g.serials[0] in serials for g in groups)
+
     def _chosen(self, groups: list[Group]) -> list[str]:
         return [s for g in groups if g.missing is None or set(g.serials) <= self.alone for s in g.serials]
 
@@ -218,13 +258,14 @@ class Courier:
             getattr(self, "do_" + what)(**kw)
 
     def do_upload(self) -> None:
-        serials = self._chosen(self.groups())
+        groups = self.groups()
+        serials = self._chosen(groups)
         if self.job or not serials:
             return
         if not self.cloud:
             raise ValueError("this laptop is not set up to upload yet")
         self.wants_drive, self.notice = False, ""
-        self._launch(Job("upload", serials))
+        self._launch(Job("upload", serials, solo=self._solo(groups, serials)))
 
     def do_without_missing(self) -> None:
         """Go on with the whole pairs. The headset whose partner is missing stays here."""
@@ -257,7 +298,8 @@ class Courier:
     def do_drive(self, path: str) -> None:
         if self.job or not self.wants_drive:
             return
-        serials = self._chosen(self.groups()) or [s for g in self.groups() for s in g.serials]
+        groups = self.groups()
+        serials = self._chosen(groups) or [s for g in groups for s in g.serials]
         need, path = sum(i.size for i in self.left(serials)), Path(path)
         try:
             free = self.free(path)
@@ -271,15 +313,15 @@ class Courier:
             self.notice = f"That drive has only {free / 1e9:.0f} GB free. Plug in a bigger one."
         else:
             self.wants_drive, self.notice = False, ""
-            self._launch(Job("copy", serials, str(path)))
+            self._launch(Job("copy", serials, str(path), solo=self._solo(groups, serials)))
 
     def _spot_new_drive(self) -> None:
         now = {str(v) for v in self.volumes()}
         new, self.drives_before = sorted(now - self.drives_before), self.drives_before & now
         for d in new:
             self.drives_before.add(d)
-            if any(i.path.startswith(d) for i in self.items):
-                continue                                    # a headset, not a drive
+            if has_card(Path(d)) or any(i.path.startswith(d) for i in self.items):
+                continue                                    # a headset's card, not a drive
             self.do_drive(d)
             if self.job:
                 return
@@ -311,7 +353,7 @@ class Courier:
             self.finder.folders, self.accepted, self.alone, self.notice = [], frozenset(), frozenset(), ""
 
     def do_folder(self, path: str) -> None:
-        if not any(True for _ in self._look_in(path)):
+        if not self._look_in(path):
             self.notice = "There are no headset recordings in that folder."
             return
         self.notice = ""
@@ -319,8 +361,7 @@ class Courier:
             self.finder.folders.append(path)
 
     def _look_in(self, path: str):
-        from .recordings import CARD_DEPTH, _walk
-        return _walk(Path(path), CARD_DEPTH)
+        return has_recordings(Path(path))
 
     def _drop_job(self) -> None:
         self.job.cancel.set()
@@ -394,7 +435,7 @@ class Courier:
         """Send everything that is ready now. True when nothing of these headsets is left."""
         self.scanned.wait()
         with self.lock:
-            left = self.left(job.serials)
+            left = [i for i in self.left(job.serials) if i.fp not in job.bad]
             order = {s: n for n, s in enumerate(job.serials)}
             rows = [g for g in group(left, self.pairs) if g.items]
         if job.mode == "upload" and not self.cloud:
@@ -404,6 +445,8 @@ class Courier:
         trouble = None
         for g in sorted(rows, key=lambda g: min(order[s] for s in g.serials)):
             lanes = [[i for i in ready if i.serial == s] for s in g.serials]
+            if job.mode == "upload":                        # two files at a time: one-minute files are too small to fill the line
+                lanes = [l[k::2] for l in lanes for k in (0, 1)]
             try:
                 self._side_by_side(job, [l for l in lanes if l])
             except (SourceGone, Changed, StillCopying) as e:        # one headset's trouble does not hold up the other pairs
@@ -412,7 +455,7 @@ class Courier:
             raise trouble
         with self.lock:
             here = {i.fp for i in self.items}
-            gone = [o[0] for fp, o in job.owed.items() if fp not in here and fp not in self.sent]
+            gone = [o[0] for fp, o in job.owed.items() if fp not in here and fp not in self.sent and fp not in job.bad]
         if gone:
             raise SourceGone(gone[0])
         if not left:
@@ -433,7 +476,7 @@ class Courier:
                 self._save_job()
 
     def _side_by_side(self, job: Job, lanes: list[list[Item]]) -> None:
-        """Both headsets of a pair at the same time, one file each."""
+        """Both headsets of a pair at the same time."""
         errors, halt = [], threading.Event()
 
         def lane(items: list[Item]):
@@ -474,21 +517,41 @@ class Courier:
                 job.owed.pop(item.fp, None)
                 job.bytes.pop(item.fp, None)
             raise
+        except Unreadable as e:                             # the rest of the card may be fine
+            log.error("%s of %s cannot be read: %s", item.name, item.serial, e)
+            with self.lock:
+                job.bad[item.fp] = item.serial
+                job.owed.pop(item.fp, None)
+                job.bytes.pop(item.fp, None)
+                self._save_job()
 
     def _deliver(self, job: Job, item: Item, there, gate) -> None:
         key = f"{self.site}/{item.day}/{item.serial}/{item.name}"
+        check = {}
+        if item.frames:
+            check = {"check": self._check(item, gate)}
+            if check["check"] not in ("ok", "no checksums"):
+                log.error("%s of %s: %s", item.name, item.serial, check["check"])
         if job.mode == "upload":
             entry = self.cloud.send(item, key, self.dir / "parts" / f"{item.fp}.json", there, gate)
         else:
             entry = self._copy_one(job, item, key, there, gate)
         with self.lock:
             there(item.size)
-            self.sent[item.fp] = {"name": item.name, "serial": item.serial, "kind": item.kind, "bytes": item.size, "day": item.day,
-                                  "whole": item.whole, "via": job.mode, "job": job.id, "at": time.time(), "utc": iso(utcnow()), **entry}
-            write_json(self.dir / "sent.json", self.sent)
+            self.sent.add(item.fp, {"name": item.name, "serial": item.serial, "kind": item.kind, "bytes": item.size, "day": item.day,
+                                  "whole": item.whole, "via": job.mode, "job": job.id, "at": time.time(), "utc": iso(utcnow()), **check, **entry})
             job.bytes.pop(item.fp, None)
             if job.phase != "running":
                 job.phase, job.why = "running", {}
+
+    def _check(self, item: Item, gate) -> str:
+        """A damaged video is sent all the same: the good part of it is still worth having."""
+        try:
+            return check_video(item.path, item.frames, gate)
+        except OSError as e:
+            if not os.path.exists(item.path):
+                raise SourceGone(item.serial) from e
+            return "could not be read"                      # sending it finds out whether it is the video or only its list
 
     def _copy_one(self, job: Job, item: Item, key: str, there, gate) -> dict:
         from .footage import sha256
@@ -510,7 +573,7 @@ class Courier:
                 digest = sha256(dst)
                 if digest == sha256(src):
                     return {"key": key, "sha256": digest, "drive": job.drive}
-                dst = dst.parent / item.fp / item.name      # another file with this name: both are kept
+                dst = dst.parent / item.fp / dst.name       # another file with this name: both are kept
                 dst.parent.mkdir(exist_ok=True)
             digest = self.copier(src, dst, tick)
             return {"key": dst.relative_to(root / DRIVE_FOLDER).as_posix(), "sha256": digest, "drive": job.drive}
@@ -522,6 +585,9 @@ class Courier:
                 raise DriveGone from e
             if not src.exists():
                 raise SourceGone(item.serial) from e
+            if not _readable(src):
+                dst.with_name(dst.name + ".part").unlink(missing_ok=True)
+                raise Unreadable(str(e)) from e
             if e.errno == errno.ENOSPC:
                 raise Blocked("full", str(e)) from e
             if item.size >= 1 << 32 and e.errno in (errno.EFBIG, errno.EINVAL):     # a drive in the old FAT32 format
@@ -536,7 +602,7 @@ class Courier:
             rows = {tuple(p) for p in self.pairs if set(p) <= set(job.serials)}
         if not files:
             return
-        d = {"site": self.site, "job": job.id, "finished_utc": iso(utcnow()), "headsets": job.serials, "known_pairs": sorted(rows), "files": files}
+        d = {"site": self.site, "job": job.id, "finished_utc": iso(utcnow()), "headsets": job.serials, "known_pairs": sorted(rows), "unreadable": len(job.bad), "files": files}
         name = f"{self.site}/_lists/{utcnow():%Y-%m-%d}-{job.id}.json"
         if job.mode == "upload":
             self.cloud.put_json(name, d)
@@ -570,7 +636,8 @@ class Courier:
             whole = [g for g in groups if g.missing is None or set(g.serials) <= self.alone]
             waiting = [g for g in groups if g not in whole]
             size = sum(i.size for i in self.left(self._chosen(groups))) or sum(i.size for i in self.left())
-            v.update(rows=[self._row(g) for g in groups], ready=len(whole), bytes=size,
+            solo = any(g.solo for g in whole)
+            v.update(rows=[self._row(g) for g in groups], solo=solo, ready=sum(len(g.serials) for g in whole) if solo else len(whole), bytes=size,
                      seconds=size / self.rate if self.rate else None)
             if self.wants_drive:
                 return {**v, "screen": "drive"}
@@ -592,7 +659,7 @@ class Courier:
                 mine[e["serial"]] += e["bytes"]
                 total[e["serial"]] += e["bytes"]
         still = {fp: (o[0], o[1]) for fp, o in job.owed.items()}                    # also what is on an unplugged headset
-        still.update({i.fp: (i.serial, i.size) for i in self.left(job.serials)})
+        still.update({i.fp: (i.serial, i.size) for i in self.left(job.serials) if i.fp not in job.bad})
         for fp, (serial, size) in still.items():
             if fp not in self.sent and serial in mine:
                 mine[serial] += min(job.bytes.get(fp, 0), size)
@@ -624,8 +691,19 @@ class Courier:
             (t0, b0), (t1, b1) = job.trail[0], job.trail[-1]
             rate = (b1 - b0) / (t1 - t0) if b1 > b0 else None
         seconds = (need - have) / rate if rate else None
-        return {"rows": out, "ready": len(rows), "percent": 100 if done else min(int(100 * have / need), 99) if need else 0, "seconds": seconds, "skipped": job.skipped,
+        return {"rows": out, "solo": job.solo, "ready": len(job.serials) if job.solo else len(rows), "percent": 100 if done else min(int(100 * have / need), 99) if need else 0, "seconds": seconds, "skipped": job.skipped,
+                "damaged": sorted({*job.bad.values(), *(e["serial"] for e in self.sent.values() if e.get("job") == job.id and e.get("check", "ok") not in ("ok", "no checksums"))}),
                 "slow": job.mode == "upload" and bool(seconds and seconds > self.slow_hours * 3600), "bytes": need}
+
+
+def _readable(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            while fh.read(1 << 20):
+                pass
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------- keep the laptop awake

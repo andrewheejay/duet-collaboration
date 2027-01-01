@@ -1,7 +1,7 @@
 """What is there to upload: the headset files on this computer, and which two headsets belong together.
 
-Files are looked for in the dashboard's inbox, on any memory card or headset that is plugged in, and in
-folders the person picked. Nothing is ever changed or deleted here.
+Files are looked for on the headsets' memory cards (``cards.py``), in the dashboard's inbox, and in folders the
+person picked. Nothing is ever changed or deleted here.
 
 A file is known by its content, not by where it is: the same clip found on a card and in the inbox is one
 clip, and a clip whose name was used again next month is a new one.
@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .cards import NO_NAME, ROOT as CARD_ROOT, CardReader, sessions
 from .fleet import KIND_ORDER, PAIR_KINDS, VIDEO_EXT, _clip_time, _sidecar_for, _split_pairs, read_sidecar_anchor
 
 FILE_RE = re.compile(
@@ -43,6 +44,8 @@ class Item:
     ready: bool = True             # False: still being copied from the headset
     whole: bool = True             # False: the video has no ending (cut by a power loss)
     seconds: float | None = None   # length, for the left camera of work footage
+    card: bool = False             # from a headset's memory card, where the name includes the recording's folder
+    frames: str | None = None      # the list with this video's checksums
 
 
 @dataclass
@@ -51,6 +54,7 @@ class Group:
     serials: list[str]             # one or two headsets that are here
     missing: str | None = None     # the partner's name, "" when nobody knows who it is, None when nothing is missing
     items: list[Item] = field(default_factory=list)
+    solo: bool = False             # from a card, and nobody has said who it works with: it goes by itself
 
 
 def fingerprint(path: Path, size: int) -> str:
@@ -122,7 +126,7 @@ def _walk(root: Path, depth: int):
     except OSError:
         return
     for e in entries:
-        if e.name.startswith((".", "$")) or e.name in (DRIVE_FOLDER, "System Volume Information"):
+        if e.name.startswith((".", "$")) or e.name in (DRIVE_FOLDER, "System Volume Information") or e.name.lower() == CARD_ROOT:
             continue
         try:
             if e.is_dir(follow_symlinks=False):
@@ -134,11 +138,16 @@ def _walk(root: Path, depth: int):
             continue
 
 
+def has_recordings(folder: Path) -> bool:
+    return bool(sessions(folder)) or any(True for _ in _walk(folder, CARD_DEPTH))
+
+
 # ---------------------------------------------------------------- looking
 class Finder:
     def __init__(self, inbox: Path, settle_s: float = SETTLE_S, volumes=volumes):
         self.inbox, self.settle_s, self.volumes = Path(inbox), settle_s, volumes
         self.folders: list[str] = []                        # picked by hand
+        self.cards = CardReader(settle_s)
         self._seen: dict[str, tuple[tuple, float]] = {}     # path -> (size and date, since when)
         self._known: dict[str, tuple[tuple, Item]] = {}     # path -> (size and date, finished answer)
 
@@ -154,7 +163,11 @@ class Finder:
 
     def scan(self) -> list[Item]:
         now, out, present = time.monotonic(), {}, set()
-        for root, depth in self.sources():
+        sources = self.sources()
+        for item in self.cards.scan(r for r, _ in sources[1:]):         # all but the inbox
+            if item.fp not in out:
+                out[item.fp] = item
+        for root, depth in sources:
             for path, st in _walk(root, depth):
                 key, sig = str(path), (st.st_size, st.st_mtime_ns)
                 if key in present:
@@ -207,8 +220,8 @@ def pairs_from_clips(items: list[Item], known=()) -> list[tuple[str, str]]:
     known = {frozenset(s.upper() for s in p) for p in known}
     groups: dict[tuple, dict[str, dict[str, Path]]] = {}
     for i in items:
-        m = FILE_RE.match(i.name)
-        if i.kind not in PAIR_KINDS or not m["cam"] or "." + m["ext"].lower() not in VIDEO_EXT:
+        m = None if i.card else FILE_RE.match(i.name)
+        if not m or i.kind not in PAIR_KINDS or not m["cam"] or "." + m["ext"].lower() not in VIDEO_EXT:
             continue
         ts = _sidecar_for(Path(i.path))
         for day in (i.day, ""):                             # "": two clocks on either side of midnight. It counts for less
@@ -243,6 +256,9 @@ def group(items: list[Item], pairs=(), here=()) -> list[Group]:
             left -= {a, b}
     for s in sorted(left):
         partner = next((b if a == s else a for a, b in pairs if s in (a, b)), "")
+        if s == NO_NAME or (not partner and all(i.card for i in by_serial[s])):      # nothing on a card says who it worked with
+            out.append(Group([s], None, by_serial[s], solo=True))
+            continue
         days = {i.day for i in by_serial[s]}
         out.append(Group([s], None if partner and all((partner, d) in here for d in days) else partner, by_serial[s]))
     return sorted(out, key=lambda g: (g.missing is not None, g.serials))
