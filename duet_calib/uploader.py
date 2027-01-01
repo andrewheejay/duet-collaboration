@@ -19,6 +19,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .cards import DEVICE_RE
 from .cloud import PROFILE, Blocked, S3Cloud
 from .courier import Courier, SLOW_HOURS
 from .fleet import write_json
@@ -55,6 +56,21 @@ def save_setup(data: Path, bucket: str, region: str, site: str, prefix: str = ""
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
             c.write(fh)
         os.replace(tmp, f)
+
+
+def save_pairs(data: Path, pairs: list[str]) -> list[list[str]]:
+    """Who works with whom, as "A+B". Recordings on a card do not say it. The new list takes the place of the old one."""
+    out, seen = [], set()
+    for p in pairs:
+        two = p.split("+")
+        if len(two) != 2 or not all(DEVICE_RE.match(s) for s in two) or two[0] == two[1]:
+            raise ValueError(f"{p} is not a pair. Write the two headset names with a plus between them, for example A12+A13")
+        if seen & set(two):
+            raise ValueError(f"{p}: a headset can only be in one pair")
+        seen |= set(two)
+        out.append(sorted(two))
+    write_json(Path(data) / "uploader" / "set-pairs.json", out)
+    return out
 
 
 # ---------------------------------------------------------------- choosing a folder
@@ -209,7 +225,7 @@ def run(data: str, inbox: str | None = None, port: int = PORT, window: bool = Tr
         courier, pick = Courier(folder, cloud, Finder(Path(inbox) if inbox else folder / "inbox"), site=cfg.get("site", "site"),
                                 slow_hours=float(cfg.get("slow_hours", SLOW_HOURS))), pick_folder
         if send_drive_again:
-            print(f"{courier.forget_drive_copies()} files that went on a drive will be sent again, if they are still on this laptop or a headset")
+            print(f"{courier.forget_drive_copies()} files that went on a drive will be sent again, if they are still on this laptop or a card")
         if only_unfinished and not (courier.job and courier.job.phase != "done"):
             return 0
     try:

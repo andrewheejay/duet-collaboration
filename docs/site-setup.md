@@ -7,7 +7,7 @@ One page for whoever runs the site. The program runs on one computer at the dock
 1. Make the installer on a computer with internet: `duetcal site-kit --out kit --platform windows --python 3.12`. Copy the `kit` folder and the Python 3.12 (64-bit) installer to a USB stick.
 2. Print `duet_board.pdf` from the kit at **100%, matte paper, A3**. Glue it flat on foam board. Bring a spare.
 3. Print the headband tags from the dashboard's Setup page and glue one flat on the front of each headset.
-4. Pack calipers, a phone for the sync page (save `duet_sync.html` on it, brightness full, screen timeout 10 minutes), a power strip with battery backup, and **two** external drives of 2 TB or more.
+4. Pack calipers, a phone for the sync page (save `duet_sync.html` on it, brightness full, screen timeout 10 minutes), a power strip with battery backup, and **two** external drives of 2 TB or more, and a card reader with a slot for every headset.
 5. Ask for the sync clip to record at **29 frames a second**, not 30. At 30 the two headsets can be about 7 ms apart instead of 2.
 
 ## First hour at the site (about 45 minutes)
@@ -28,8 +28,8 @@ One page for whoever runs the site. The program runs on one computer at the dock
 | Before and after any restart or battery swap | Both workers | Look at the phone together 10 s. Hours without a sync on both sides do not count |
 | End | Both workers | The same three checks, then dock |
 | End | Supervisor | Open **Footage**. Read every red line. Compare "Recorded" with "Synced" |
-| End | Supervisor | Double-click **Upload footage** on the desktop and press **Upload**. Leave the laptop open and plugged in |
-| End | Supervisor | Run the backup (below). Wipe a card only when every part on it shows **Backed up: Yes** |
+| End | Supervisor | Put the headsets' memory cards in the card reader. If Windows offers to format one, press **Cancel**. Double-click **Upload footage** on the desktop and press **Upload**. Leave the laptop open and plugged in |
+| End | Supervisor | Run the backup (below). Wipe a card only when every part on it shows **Backed up: Yes**. Keep a headset's own card until Duet says its footage arrived |
 
 Backup, to a drive that is not the one the clips are on: run `backup.bat E:\duet-backup` in the `duet` folder.
 

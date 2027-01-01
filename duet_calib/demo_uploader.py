@@ -86,7 +86,7 @@ def demo_courier(kind: str = "normal"):
             super().do_folder(path)
 
         def _look_in(self, path):
-            return [1]
+            return True
 
         def _write_manifest(self, job):
             pass

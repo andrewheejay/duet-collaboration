@@ -84,7 +84,7 @@ Every check also runs on its own, writes a JSON report, and exits with 0 on pass
 | Print and set up | `board`, `sync-page`, `tags` |
 | Check headsets | `calibrate`, `check`, `sync`, `drift`, `pose`, `lr-sync` |
 | Check recordings | `footage` |
-| Send footage | `uploader`, `uploader-setup` |
+| Send footage | `uploader`, `uploader-setup`, `uploader-pairs` |
 | Run a site | `serve`, `doctor`, `backup`, `site-kit` |
 | Made-up test data | `demo`, `demo-fleet` |
 
@@ -92,7 +92,7 @@ Every check also runs on its own, writes a JSON report, and exits with 0 on pass
 
 ```bash
 pip install -e . pytest "moto[server,s3]"
-python -m pytest -q       # 218 tests, about 5 minutes
+python -m pytest -q       # 247 tests, about 5 minutes
 ```
 
 | File in `duet_calib/` | What it holds |
@@ -104,7 +104,7 @@ python -m pytest -q       # 218 tests, about 5 minutes
 | `fleet.py`, `jobs.py` | Inbox rules, which hours count, and the job queue |
 | `server.py`, `web/` | The dashboard and worker screen |
 | `site.py` | Disk warnings, `doctor`, backup and the installer |
-| `uploader.py`, `courier.py`, `recordings.py`, `cloud.py`, `web/upload.html` | The upload app: its page, its job, what there is to send, and S3 |
+| `uploader.py`, `courier.py`, `recordings.py`, `cards.py`, `cloud.py`, `web/upload.html` | The upload app: its page, its job, what there is to send, memory cards, and S3 |
 | `synth.py`, `demo_fleet.py` | Made-up clips for tests and demos |
 
 [docs/reference.md](docs/reference.md) has the details: what each worker screen means, how hours are certified, how the sync and pose checks work, the test results, and what is still to do.

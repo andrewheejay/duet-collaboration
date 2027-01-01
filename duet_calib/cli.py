@@ -413,6 +413,15 @@ def cmd_uploader_setup(a):
     print(f"It works. This laptop uploads at about {rate * 8 / 1e6:.0f} Mbps, so one pair's shift (100 GB) takes about {100e9 / rate / 3600:.0f} hours.")
 
 
+def cmd_uploader_pairs(a):
+    from .uploader import save_pairs
+    try:
+        made = save_pairs(Path(a.data), a.pairs)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    print(f"Saved {len(made)} pairs. Close the upload app and open it again." if made else "Saved: no pairs. Close the upload app and open it again.")
+
+
 def cmd_site_kit(a):
     from .site import site_kit
     out = site_kit(Path(a.out), a.platform, a.python)
@@ -561,6 +570,11 @@ def main(argv=None) -> int:
     t.add_argument("--site", required=True, help="short name of this site: letters, numbers and dashes")
     t.add_argument("--prefix", default="", help="folder inside the bucket")
     t.set_defaults(fn=cmd_uploader_setup)
+
+    t = sub.add_parser("uploader-pairs", help="say which headsets work together, so the upload app can name a missing one")
+    t.add_argument("--data", default="duet_data")
+    t.add_argument("pairs", nargs="*", metavar="A+B", help="two headset names with a plus between them. All pairs at once; none clears the list")
+    t.set_defaults(fn=cmd_uploader_pairs)
 
     q = sub.add_parser("site-kit", help="pack an installer that needs no internet at the site")
     q.add_argument("--out", required=True)
